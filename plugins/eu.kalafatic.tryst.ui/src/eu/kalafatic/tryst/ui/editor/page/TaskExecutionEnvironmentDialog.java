@@ -71,18 +71,20 @@ public class TaskExecutionEnvironmentDialog extends Dialog {
         if (agentRepository != null) {
             agents.addAll(agentRepository.findAll());
         }
-        if (modelCatalog != null) {
-            modelCatalog.getAllModels().stream()
-                    .filter(m -> m.available() && m.published())
-                    .map(m -> m.modelIdentifier())
-                    .distinct()
-                    .forEach(models::add);
-        }
         ExecutionConfiguration existing = null;
         ExecutionConfigurationService service = TrystUiServices.getExecutionConfigurationService();
         if (service != null) {
             ExecutionConfiguration resolved = service.resolve(projectId, taskId);
             existing = resolved;
+        }
+        if (modelCatalog != null) {
+            // Provider-scoped model list: only the models of the provider that will serve
+            // the task may be selected. A model of another provider would be persisted as
+            // a pairing that cannot work.
+            String effectiveProviderId = existing == null ? "" : existing.providerId();
+            for (String model : selectableModels(effectiveProviderId)) {
+                models.add(model);
+            }
         }
 
         harnessCombo = combo(container, "Harness:", harnesses,
@@ -105,6 +107,7 @@ public class TaskExecutionEnvironmentDialog extends Dialog {
             modelCombo.add(currentModel, 0);
         }
         modelCombo.setText(currentModel);
+        providerCombo.addListener(SWT.Selection, e -> repopulateModels(providerRegistry));
         agentCombo = combo(container, "Agent Profile:", agents,
                 AgentConfiguration::getName,
                 existing == null ? "" : existing.agentProfileId(),
@@ -135,6 +138,55 @@ public class TaskExecutionEnvironmentDialog extends Dialog {
         return combo.getSelectionIndex() > 0 ? combo.getText() : "";
     }
 
+    /** The provider that will serve the task: explicit selection, else the resolved one. */
+    private String providerIdFor(String projectId, String taskId) {
+        var resolver = TrystUiServices.getAiExecutionResolver();
+        try {
+            return resolver == null ? "" : resolver.resolve(projectId, taskId).providerId();
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    private List<String> selectableModels(String providerId) {
+        var resolver = TrystUiServices.getAiExecutionResolver();
+        if (resolver != null) {
+            return resolver.availableModelsForProvider(providerId);
+        }
+        var catalog = TrystUiServices.getAiModelRegistryService();
+        if (catalog == null || providerId == null || providerId.isBlank()) {
+            return List.of();
+        }
+        return catalog.getModelsForProvider(providerId).stream()
+                .filter(m -> m.available() && m.published())
+                .map(eu.kalafatic.tryst.domain.ai.AiModelRegistryService.PublishedModel::modelIdentifier)
+                .distinct()
+                .toList();
+    }
+
+    private void repopulateModels(AiProviderRegistry providerRegistry) {
+        if (modelCombo == null || modelCombo.isDisposed()) {
+            return;
+        }
+        String providerId = resolveId(providerCombo, providers, AiProviderDescriptor::id);
+        if (providerId.isBlank()) {
+            providerId = providerIdFor(projectId, taskId);
+        }
+        String current = modelCombo.getText();
+        modelCombo.removeAll();
+        List<String> available = selectableModels(providerId);
+        for (String model : available) {
+            modelCombo.add(model);
+        }
+        if (!providerId.isBlank() && current != null && !current.isBlank()
+                && !available.contains(current)) {
+            // The previous model belongs to another provider: never keep it silently.
+            modelCombo.setText("");
+        } else if (current != null && !current.isBlank()) {
+            modelCombo.setText(current);
+        }
+    }
+
     @Override
     protected void okPressed() {
         ExecutionConfigurationService service = TrystUiServices.getExecutionConfigurationService();
@@ -147,6 +199,17 @@ public class TaskExecutionEnvironmentDialog extends Dialog {
                     providerId, modelCombo.getText().trim(), agentId, java.util.Map.of(),
                     java.util.List.of(), java.util.Map.of(), java.util.Map.of(),
                     ExecutionConfiguration.SOURCE_TASK));
+            // This dialog is the explicit, user-authorized way to change a task's execution
+            // environment: re-materialise the immutable snapshot so the change takes effect
+            // instead of being silently ignored by the snapshot-first execution path.
+            var resolver = TrystUiServices.getAiExecutionResolver();
+            if (resolver != null) {
+                try {
+                    resolver.refreshTaskSnapshot(projectId, taskId);
+                } catch (Exception ignored) {
+                    // The override is persisted; the snapshot refresh is best-effort.
+                }
+            }
         }
         super.okPressed();
     }

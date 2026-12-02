@@ -4,6 +4,7 @@ import eu.kalafatic.tryst.core.event.EventBus;
 import eu.kalafatic.tryst.core.log.TrystLog;
 import eu.kalafatic.tryst.domain.ai.AiModelRegistryService;
 import eu.kalafatic.tryst.domain.ai.AiProviderRegistry;
+import eu.kalafatic.tryst.domain.ai.AIProvider;
 import eu.kalafatic.tryst.domain.harness.CodingHarnessAdapter;
 import eu.kalafatic.tryst.domain.harness.ConnectedApplicationDescriptor;
 import eu.kalafatic.tryst.domain.harness.ConnectedApplicationRegistry;
@@ -74,6 +75,54 @@ public class ExecutionEnvironmentMonitor {
         MODEL
     }
 
+    /**
+     * Provider-scoped readiness of the selected model. TRYST never reports the MODEL
+     * component healthy when the selected model belongs to another provider, is missing
+     * from the resolved provider's catalog, or has not been loaded by a provider that
+     * requires explicit loading.
+     */
+    public enum ModelReadiness {
+        /** A model is selected and is available (and loaded when required) from its provider. */
+        READY,
+        /** The resolved inference provider is missing, disabled or unreachable. */
+        PROVIDER_UNAVAILABLE,
+        /** The selected model is not available from the resolved provider's catalog. */
+        MODEL_NOT_AVAILABLE,
+        /** The model exists but the provider has not loaded it and cannot serve inference. */
+        MODEL_NOT_LOADED,
+        /** The resolved provider's model catalog has not been discovered yet. */
+        CATALOG_NOT_DISCOVERED
+    }
+
+    /**
+     * Resolved AI execution environment as evaluated by the monitor: the authoritative
+     * provider/model/endpoint actually used for execution plus their live readiness.
+     */
+    public record AiEnvironmentSummary(
+            String providerId,
+            String providerType,
+            String endpoint,
+            String modelId,
+            boolean providerEnabled,
+            boolean providerReachable,
+            boolean catalogDiscovered,
+            boolean modelAvailable,
+            boolean modelLoaded,
+            ModelReadiness readiness
+    ) {
+        public AiEnvironmentSummary {
+            providerId = providerId == null ? "" : providerId;
+            providerType = providerType == null ? "" : providerType;
+            endpoint = endpoint == null ? "" : endpoint;
+            modelId = modelId == null ? "" : modelId;
+            readiness = readiness == null ? ModelReadiness.CATALOG_NOT_DISCOVERED : readiness;
+        }
+
+        public boolean ready() {
+            return readiness == ModelReadiness.READY;
+        }
+    }
+
     /** Health state of one execution environment component. */
     public record ComponentState(
             ComponentId id,
@@ -105,8 +154,23 @@ public class ExecutionEnvironmentMonitor {
             String readyMessage,
             Instant lastSuccessfulCheck,
             Instant lastFailedCheck,
-            String episodeKey
+            String episodeKey,
+            AiEnvironmentSummary aiEnvironment
     ) {
+        /** Backward-compatible construction without the resolved AI summary. */
+        public EnvironmentSnapshot(Instant timestamp,
+                Map<ComponentId, ComponentState> components,
+                List<String> problems,
+                List<ComponentId> requiredComponents,
+                boolean ready,
+                String readyMessage,
+                Instant lastSuccessfulCheck,
+                Instant lastFailedCheck,
+                String episodeKey) {
+            this(timestamp, components, problems, requiredComponents, ready, readyMessage,
+                    lastSuccessfulCheck, lastFailedCheck, episodeKey, null);
+        }
+
         public EnvironmentSnapshot {
             Objects.requireNonNull(timestamp, "timestamp must not be null");
             Objects.requireNonNull(components, "components must not be null");
@@ -310,32 +374,42 @@ public class ExecutionEnvironmentMonitor {
         }
     }
 
+    /**
+     * Serialises assessments. A periodic cycle and an explicit refresh may overlap (for
+     * example an operator refresh while the scheduler is already evaluating); without
+     * this lock the slower, older assessment could overwrite the newer snapshot and make
+     * readiness report a stale state.
+     */
+    private final Object assessmentLock = new Object();
+
     private EnvironmentSnapshot performAssessment(boolean withModelDiscovery) {
-        EnvironmentSnapshot next = evaluate(withModelDiscovery);
-        EnvironmentSnapshot previous = snapshot;
-        snapshot = next;
+        synchronized (assessmentLock) {
+            EnvironmentSnapshot next = evaluate(withModelDiscovery);
+            EnvironmentSnapshot previous = snapshot;
+            snapshot = next;
 
-        boolean componentsChanged = !sameComponents(previous.components(), next.components());
-        boolean readinessChanged = previous.ready() != next.ready();
-        boolean episodeChanged = !Objects.equals(previous.episodeKey(), next.episodeKey());
-        boolean problemsChanged = !new ArrayList<>(previous.problems()).equals(next.problems());
+            boolean componentsChanged = !sameComponents(previous.components(), next.components());
+            boolean readinessChanged = previous.ready() != next.ready();
+            boolean episodeChanged = !Objects.equals(previous.episodeKey(), next.episodeKey());
+            boolean problemsChanged = !new ArrayList<>(previous.problems()).equals(next.problems());
 
-        if (componentsChanged || readinessChanged || episodeChanged || problemsChanged) {
-            if (eventBus != null) {
-                eventBus.publish(new EnvironmentEvents.StatusChangedEvent(next));
+            if (componentsChanged || readinessChanged || episodeChanged || problemsChanged) {
+                if (eventBus != null) {
+                    eventBus.publish(new EnvironmentEvents.StatusChangedEvent(next));
+                }
             }
-        }
-        if (readinessChanged || episodeChanged) {
-            TrystLog.info(ExecutionEnvironmentMonitor.class,
-                    "Execution readiness changed: ready=" + next.ready()
-                            + " episode=" + next.episodeKey()
-                            + " problems=" + next.problems());
-            if (eventBus != null) {
-                eventBus.publish(new EnvironmentEvents.ReadinessChangedEvent(
-                        next.ready(), next.readyMessage(), next.problems(), next.episodeKey()));
+            if (readinessChanged || episodeChanged) {
+                TrystLog.info(ExecutionEnvironmentMonitor.class,
+                        "Execution readiness changed: ready=" + next.ready()
+                                + " episode=" + next.episodeKey()
+                                + " problems=" + next.problems());
+                if (eventBus != null) {
+                    eventBus.publish(new EnvironmentEvents.ReadinessChangedEvent(
+                            next.ready(), next.readyMessage(), next.problems(), next.episodeKey()));
+                }
             }
+            return next;
         }
-        return next;
     }
 
     private static boolean sameComponents(Map<ComponentId, ComponentState> a,
@@ -434,15 +508,41 @@ public class ExecutionEnvironmentMonitor {
                     "No coding harness selected (built-in local agent fallback)", now));
         }
 
+        // --- RESOLVED AI EXECUTION (single authoritative source) ---
+        eu.kalafatic.tryst.domain.ai.AiExecutionResolver.ResolvedExecution resolvedExecution = null;
+        if (aiExecutionResolver != null) {
+            try {
+                resolvedExecution = aiExecutionResolver.resolve(null, null);
+            } catch (Exception e) {
+                TrystLog.warn(ExecutionEnvironmentMonitor.class,
+                        "AI execution resolution failed: " + e.getMessage());
+            }
+        }
+        String resolvedProviderId = resolvedExecution != null ? resolvedExecution.providerId() : "";
+        if (resolvedProviderId.isBlank() && providerRegistry != null) {
+            // No resolver (or no provider in the execution configuration): fall back to the
+            // explicitly selected default provider, exactly like the resolver does.
+            resolvedProviderId = safeGet(providerRegistry::getDefaultProviderId).orElse("");
+        }
+        eu.kalafatic.tryst.domain.ai.AiProviderDescriptor resolvedProvider = null;
+        if (!resolvedProviderId.isBlank() && providerRegistry != null) {
+            try {
+                resolvedProvider = providerRegistry.findProvider(resolvedProviderId).orElse(null);
+            } catch (Exception ignored) {
+                resolvedProvider = null;
+            }
+        }
+
         // --- PROVIDER ---
+        boolean providerReachable = false;
         if (providerRegistry != null) {
             required.add(ComponentId.PROVIDER);
-            Optional<String> defaultProviderId = safeGet(providerRegistry::getDefaultProviderId);
-            if (defaultProviderId.isEmpty()) {
-                // No default provider selected yet: fall back to any enabled provider that
-                // is ONLINE in the shared model catalog (mirrors the /api/health rule).
-                // Reported as DEGRADED so the configuration gap stays visible without
-                // blocking a working installation.
+            if (resolvedProviderId.isBlank()) {
+                // No provider resolved (no explicit selection and no unambiguous single
+                // enabled provider): fall back to any enabled provider that is ONLINE in
+                // the shared model catalog (mirrors the /api/health rule). Reported as
+                // DEGRADED so the configuration gap stays visible without blocking a
+                // working installation.
                 java.util.List<AiModelRegistryService.AiProviderInfo> infos =
                         modelRegistry != null ? modelRegistry.getAllProviders() : java.util.List.of();
                 Optional<AiModelRegistryService.AiProviderInfo> online = infos.stream()
@@ -450,6 +550,7 @@ public class ExecutionEnvironmentMonitor {
                         .filter(i -> i.health() == AiModelRegistryService.ProviderHealth.ONLINE)
                         .findFirst();
                 if (online.isPresent()) {
+                    providerReachable = true;
                     components.put(ComponentId.PROVIDER, new ComponentState(ComponentId.PROVIDER,
                             "Inference Provider", Health.DEGRADED,
                             "No default provider selected; using reachable provider \""
@@ -461,21 +562,27 @@ public class ExecutionEnvironmentMonitor {
                             "No default inference provider configured and no reachable provider detected", now));
                     problems.add("No reachable inference provider is configured.");
                 }
+            } else if (resolvedProvider == null) {
+                allChecksPassed = false;
+                providerReachable = false;
+                components.put(ComponentId.PROVIDER, new ComponentState(ComponentId.PROVIDER,
+                        "Inference Provider", Health.UNAVAILABLE,
+                        "Resolved inference provider \"" + resolvedProviderId + "\" is not registered", now));
+                problems.add("Resolved inference provider \"" + resolvedProviderId
+                        + "\" is not registered in TRYST.");
             } else {
-                String providerId = defaultProviderId.get();
+                String providerId = resolvedProviderId;
                 AiProviderRegistry.ConnectionStatus status = withTimeout(
                         () -> providerRegistry.testConnection(providerId), checkTimeout,
                         AiProviderRegistry.ConnectionStatus.error("Connection test timed out"));
-                String providerName = providerId;
-                try {
-                    providerName = providerRegistry.findProvider(providerId)
-                            .map(p -> p.name() != null && !p.name().isBlank() ? p.name() : p.id())
-                            .orElse(providerId);
-                } catch (Exception ignored) {}
+                String providerName = resolvedProvider.name() != null
+                        && !resolvedProvider.name().isBlank()
+                                ? resolvedProvider.name() : resolvedProvider.id();
                 if (status != null && status.success()) {
+                    providerReachable = true;
                     components.put(ComponentId.PROVIDER, new ComponentState(ComponentId.PROVIDER,
                             "Inference Provider", Health.OPERATIONAL,
-                            providerName + ": " + status.message(), now));
+                            providerName + " (" + resolvedProvider.type() + "): " + status.message(), now));
                     if (!providerWasConnected) {
                         // Recovery: the provider just came back; refresh the model catalog
                         // so the model indicator recovers without an operator round-trip.
@@ -486,6 +593,7 @@ public class ExecutionEnvironmentMonitor {
                     }
                 } else {
                     allChecksPassed = false;
+                    providerReachable = false;
                     providerWasConnected = false;
                     String message = status != null ? status.message() : "Provider unreachable";
                     components.put(ComponentId.PROVIDER, new ComponentState(ComponentId.PROVIDER,
@@ -500,13 +608,18 @@ public class ExecutionEnvironmentMonitor {
                     "Provider registry is not available", now));
         }
 
-        // --- MODEL ---
+        // --- MODEL (provider-scoped, authoritative resolution) ---
+        AiEnvironmentSummary aiEnvironment = null;
         if (modelRegistry != null) {
             required.add(ComponentId.MODEL);
             if (withModelDiscovery && providerRegistry != null) {
                 try {
-                    Optional<String> defaultProviderId = safeGet(providerRegistry::getDefaultProviderId);
-                    defaultProviderId.ifPresent(id -> providerRegistry.discoverModels(id));
+                    String discoveryProvider = !resolvedProviderId.isBlank()
+                            ? resolvedProviderId
+                            : safeGet(providerRegistry::getDefaultProviderId).orElse("");
+                    if (!discoveryProvider.isBlank()) {
+                        providerRegistry.discoverModels(discoveryProvider);
+                    }
                 } catch (Exception e) {
                     TrystLog.warn(ExecutionEnvironmentMonitor.class,
                             "Model discovery during environment check failed: " + e.getMessage());
@@ -515,43 +628,113 @@ public class ExecutionEnvironmentMonitor {
             // The authoritative selected model comes from the unified execution
             // configuration resolver (never the legacy catalog default).
             String selectedModel = resolveSelectedModel();
-            List<AiModelRegistryService.PublishedModel> published;
+            List<AiModelRegistryService.PublishedModel> providerModels;
             try {
-                published = modelRegistry.getAllModels();
+                providerModels = resolvedProviderId.isBlank() || modelRegistry == null
+                        ? List.of()
+                        : modelRegistry.getModelsForProvider(resolvedProviderId);
             } catch (Exception e) {
-                published = List.of();
+                providerModels = List.of();
             }
-            boolean selectedAvailable = false;
-            AiModelRegistryService.PublishedModel match = null;
+            boolean catalogDiscovered = aiExecutionResolver != null
+                    ? aiExecutionResolver.hasDiscoveredCatalog(resolvedProviderId)
+                    : !providerModels.isEmpty();
+            boolean modelAvailable = false;
             if (selectedModel != null && !selectedModel.isBlank()) {
-                for (AiModelRegistryService.PublishedModel m : published) {
-                    if (m.available() && selectedModel.equals(m.modelIdentifier())) {
-                        selectedAvailable = true;
-                        match = m;
-                        break;
+                if (aiExecutionResolver != null && !resolvedProviderId.isBlank()) {
+                    // Authoritative provider-scoped availability, honouring the provider's
+                    // own identifier namespace (ENR serves "ollama:<model>").
+                    modelAvailable = aiExecutionResolver.isModelAvailableForProvider(
+                            resolvedProviderId, selectedModel);
+                } else {
+                    for (AiModelRegistryService.PublishedModel m : providerModels) {
+                        if (m.available() && selectedModel.equals(m.modelIdentifier())) {
+                            modelAvailable = true;
+                            break;
+                        }
                     }
                 }
             }
+            AIProvider.ModelLoadingState loadingState = AIProvider.ModelLoadingState.UNKNOWN;
+            boolean modelLoaded = false;
+            ModelReadiness readiness;
+            Health modelHealth;
+            String detail;
+            String problem = null;
             if (selectedModel == null || selectedModel.isBlank()) {
-                allChecksPassed = false;
-                components.put(ComponentId.MODEL, new ComponentState(ComponentId.MODEL,
-                        "Model", Health.UNAVAILABLE, "No model selected", now));
-                problems.add("No model is selected for execution.");
-            } else if (selectedAvailable) {
-                String providerPart = match != null && match.providerId() != null ? match.providerId() : "";
-                components.put(ComponentId.MODEL, new ComponentState(ComponentId.MODEL,
-                        "Model", Health.OPERATIONAL,
-                        "Selected model \"" + selectedModel + "\" available"
-                                + (providerPart.isBlank() ? "" : " via " + providerPart), now));
+                readiness = ModelReadiness.MODEL_NOT_AVAILABLE;
+                modelHealth = Health.UNAVAILABLE;
+                detail = "MODEL_NOT_AVAILABLE: no model is selected";
+                problem = "No model is selected for execution.";
+            } else if (resolvedProvider == null || !providerReachable) {
+                readiness = ModelReadiness.PROVIDER_UNAVAILABLE;
+                modelHealth = Health.UNAVAILABLE;
+                detail = "PROVIDER_UNAVAILABLE: inference provider \""
+                        + (resolvedProviderId.isBlank() ? "(none)" : resolvedProviderId)
+                        + "\" is not reachable; selected model \"" + selectedModel
+                        + "\" cannot be verified";
+                problem = "Selected model \"" + selectedModel
+                        + "\" cannot be used because its inference provider is unavailable.";
+            } else if (!catalogDiscovered) {
+                readiness = ModelReadiness.CATALOG_NOT_DISCOVERED;
+                modelHealth = Health.UNAVAILABLE;
+                detail = "CATALOG_NOT_DISCOVERED: no models discovered for provider \""
+                        + resolvedProviderId + "\" yet; selected model \"" + selectedModel
+                        + "\" cannot be verified";
+                problem = "The model catalog of provider \"" + resolvedProviderId
+                        + "\" has not been discovered; selected model \"" + selectedModel
+                        + "\" cannot be verified.";
+            } else if (!modelAvailable) {
+                readiness = ModelReadiness.MODEL_NOT_AVAILABLE;
+                modelHealth = Health.UNAVAILABLE;
+                detail = "MODEL_NOT_AVAILABLE: selected model \"" + selectedModel
+                        + "\" is not available from provider \"" + resolvedProviderId + "\"";
+                problem = "Selected model \"" + selectedModel
+                        + "\" is not available from the resolved provider \""
+                        + resolvedProviderId + "\".";
             } else {
-                // Single source of truth: a missing selected model blocks execution.
-                // TRYST never silently substitutes another model.
+                loadingState = loadingStateOf(resolvedProviderId, selectedModel);
+                if (loadingState == AIProvider.ModelLoadingState.NOT_LOADED) {
+                    readiness = ModelReadiness.MODEL_NOT_LOADED;
+                    modelHealth = Health.DEGRADED;
+                    detail = "MODEL_NOT_LOADED: provider \"" + resolvedProviderId
+                            + "\" has not loaded model \"" + selectedModel
+                            + "\"; inference is rejected until it is loaded";
+                    problem = "Selected model \"" + selectedModel
+                            + "\" is not loaded by provider \"" + resolvedProviderId + "\".";
+                } else {
+                    readiness = ModelReadiness.READY;
+                    modelHealth = Health.OPERATIONAL;
+                    modelLoaded = true;
+                    detail = "Selected model \"" + selectedModel + "\" available via "
+                            + resolvedProviderId
+                            + (loadingState == AIProvider.ModelLoadingState.LOADED ? " (loaded)" : "");
+                }
+            }
+            if (readiness != ModelReadiness.READY) {
                 allChecksPassed = false;
                 components.put(ComponentId.MODEL, new ComponentState(ComponentId.MODEL,
-                        "Model", Health.UNAVAILABLE,
-                        "Selected model \"" + selectedModel + "\" is not installed", now));
-                problems.add("Selected model \"" + selectedModel + "\" is not installed.");
+                        "Model", modelHealth, detail, now));
+                if (problem != null) {
+                    problems.add(problem);
+                }
+            } else {
+                components.put(ComponentId.MODEL, new ComponentState(ComponentId.MODEL,
+                        "Model", modelHealth, detail, now));
             }
+            aiEnvironment = new AiEnvironmentSummary(
+                    resolvedProviderId,
+                    resolvedExecution != null ? resolvedExecution.providerType()
+                            : (resolvedProvider != null ? resolvedProvider.type() : ""),
+                    resolvedExecution != null ? resolvedExecution.endpoint()
+                            : (resolvedProvider != null ? resolvedProvider.endpoint() : ""),
+                    selectedModel == null ? "" : selectedModel,
+                    resolvedProvider != null && resolvedProvider.enabled(),
+                    providerReachable,
+                    catalogDiscovered,
+                    modelAvailable,
+                    modelLoaded,
+                    readiness);
         } else {
             components.put(ComponentId.MODEL, new ComponentState(ComponentId.MODEL,
                     "Model", Health.UNKNOWN, "Model registry is not available", now));
@@ -572,7 +755,35 @@ public class ExecutionEnvironmentMonitor {
         String episodeKey = ready ? "READY" : "BLOCKED:" + String.join("|", sortedProblems);
 
         return new EnvironmentSnapshot(now, components, problems, required, ready,
-                readyMessage, lastSuccess, lastFailure, episodeKey);
+                readyMessage, lastSuccess, lastFailure, episodeKey, aiEnvironment);
+    }
+
+    /**
+     * Loading state of the selected model in the resolved provider's backend, bounded by
+     * the monitor's per-check timeout. Providers that do not support explicit loading
+     * report {@code UNKNOWN}/{@code NOT_SUPPORTED}, which never blocks readiness.
+     */
+    private AIProvider.ModelLoadingState loadingStateOf(String providerId, String model) {
+        if (providerRegistry == null || providerId == null || providerId.isBlank()) {
+            return AIProvider.ModelLoadingState.UNKNOWN;
+        }
+        Optional<AIProvider> adapter;
+        try {
+            adapter = providerRegistry.findAdapter(providerId);
+        } catch (Exception e) {
+            return AIProvider.ModelLoadingState.UNKNOWN;
+        }
+        if (adapter.isEmpty()) {
+            return AIProvider.ModelLoadingState.UNKNOWN;
+        }
+        return withTimeout(() -> {
+            var future = adapter.get().modelLoadingState(model);
+            if (future == null) {
+                return AIProvider.ModelLoadingState.UNKNOWN;
+            }
+            return future.get(Math.max(1, checkTimeout.toMillis()),
+                    java.util.concurrent.TimeUnit.MILLISECONDS);
+        }, checkTimeout, AIProvider.ModelLoadingState.UNKNOWN);
     }
 
     private static <T> Optional<T> safeGet(Supplier<Optional<T>> supplier) {

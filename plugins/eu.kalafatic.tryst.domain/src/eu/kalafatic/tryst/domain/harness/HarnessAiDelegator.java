@@ -105,10 +105,12 @@ public class HarnessAiDelegator implements ExternalAiDelegator {
             return DelegationResult.notHandled();
         }
         CodingHarnessAdapter adapter = selected.get();
-        // Persist the immutable execution-configuration snapshot BEFORE the harness starts:
-        // later configuration changes never modify this execution, and the runtime
-        // monitor reports the actual environment of the task.
-        if (executionConfigurationService != null && task != null && task.getId() != null) {
+        // Persist the immutable execution-configuration snapshot BEFORE the harness starts
+        // when the task does not have one yet (tasks accepted before the snapshot feature).
+        // An existing snapshot is never overwritten: later configuration changes must not
+        // rewrite the recorded environment of an accepted task.
+        if (executionConfigurationService != null && task != null && task.getId() != null
+                && executionConfigurationService.getSnapshot(task.getId()).isEmpty()) {
             ExecutionConfiguration snapshot = resolvedConfig != null ? resolvedConfig
                     : executionConfigurationService.resolve(task.getProjectId(),
                             task.getId());

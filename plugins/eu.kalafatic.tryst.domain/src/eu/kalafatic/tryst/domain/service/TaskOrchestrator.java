@@ -57,6 +57,7 @@ public class TaskOrchestrator {
     private eu.kalafatic.tryst.domain.ai.ModelRegistry modelRegistry;
     private eu.kalafatic.tryst.domain.ai.ExecutionConfigurationService executionConfigurationService;
     private eu.kalafatic.tryst.domain.ai.AiProviderRegistry aiProviderRegistry;
+    private eu.kalafatic.tryst.domain.ai.AiExecutionResolver aiExecutionResolver;
     private final PromptContextBuilder promptContextBuilder;
     private final TaskAnalyzer taskAnalyzer;
     private final ImplementationPlanner implementationPlanner;
@@ -246,6 +247,13 @@ public class TaskOrchestrator {
 
         taskRepository.saveTask(task);
 
+        // Immutable execution-configuration snapshot: captured once, at acceptance, from
+        // the authoritative resolver. Later global/project configuration changes never
+        // alter this task's harness/provider/endpoint/model. When no model is resolvable
+        // no snapshot is written (an unusable environment is never pinned to a task) and
+        // execution fails later with an actionable configuration diagnostic.
+        captureTaskConfigurationSnapshot(task);
+
         // Execution-environment readiness gate: the task is accepted and persisted even
         // when the environment is unavailable, but it must not be enqueued for execution
         // until all required components are ready.
@@ -285,6 +293,32 @@ public class TaskOrchestrator {
         }
 
         return task;
+    }
+
+    /**
+     * Captures (once) the task's immutable execution-configuration snapshot through the
+     * authoritative resolver. A failure to persist it is a real persistence failure and
+     * therefore fails the submission instead of silently accepting a task whose execution
+     * environment cannot be reproduced.
+     */
+    private void captureTaskConfigurationSnapshot(Task task) {
+        if (aiExecutionResolver == null || task == null || task.getId() == null) {
+            return;
+        }
+        try {
+            eu.kalafatic.tryst.domain.ai.AiExecutionResolver.ResolvedExecution resolved =
+                    aiExecutionResolver.snapshotTaskConfiguration(
+                            task.getProjectId(), task.getId());
+            if (resolved != null && resolved.hasModel()) {
+                TrystLog.info(TaskOrchestrator.class,
+                        "Task [" + task.getId() + "] pinned to immutable execution snapshot: provider="
+                                + resolved.providerId() + " model=" + resolved.modelId()
+                                + " endpoint=" + resolved.endpoint());
+            }
+        } catch (Exception e) {
+            throw new TrystDomainException(
+                    "Could not persist the task execution-configuration snapshot: " + e.getMessage());
+        }
     }
 
     /**
@@ -932,6 +966,20 @@ public class TaskOrchestrator {
         rebuildModelSelectionService();
     }
 
+    /**
+     * Wires the authoritative AI execution resolver. When present, a task executes with
+     * its immutable configuration snapshot (materialised on acceptance) and a later
+     * global configuration change can never alter the task's provider, endpoint or model.
+     */
+    public void setAiExecutionResolver(
+            eu.kalafatic.tryst.domain.ai.AiExecutionResolver aiExecutionResolver) {
+        this.aiExecutionResolver = aiExecutionResolver;
+    }
+
+    public eu.kalafatic.tryst.domain.ai.AiExecutionResolver getAiExecutionResolver() {
+        return aiExecutionResolver;
+    }
+
     private void rebuildModelSelectionService() {
         this.modelSelectionService = new eu.kalafatic.tryst.domain.ai.ModelSelectionService(
                 this.modelRegistry, this.executionConfigurationService, this.aiProviderRegistry);
@@ -1015,8 +1063,35 @@ public class TaskOrchestrator {
         }
     }
 
-    private void executeTaskAsync(Task task, String workerId) {
-        Project project = null;
+    /**
+     * The exact model the task must execute with:
+     * <ol>
+     *   <li>the task's immutable snapshot (authoritative once acceptance captured it);</li>
+     *   <li>otherwise the GLOBAL → PROJECT → TASK resolution (legacy tasks / tests).</li>
+     * </ol>
+     * The task snapshot is materialised lazily when the resolver is wired but no snapshot
+     * exists yet (tasks accepted before this feature or during a configuration repair).
+     */
+    private String resolveTaskModel(Task task) {
+        if (aiExecutionResolver != null) {
+            try {
+                eu.kalafatic.tryst.domain.ai.AiExecutionResolver.ResolvedExecution resolved =
+                        aiExecutionResolver.snapshotTaskConfiguration(
+                                task.getProjectId(), task.getId());
+                if (resolved != null) {
+                    return resolved.modelId();
+                }
+            } catch (Exception e) {
+                TrystLog.warn(TaskOrchestrator.class,
+                        "Task configuration resolution failed for " + task.getId() + ": "
+                                + e.getMessage());
+            }
+        }
+        return modelSelectionService.selectModel(task, null,
+                eu.kalafatic.tryst.domain.model.UserRole.USER);
+    }
+
+    private void executeTaskAsync(Task task, String workerId) {        Project project = null;
         Workspace workspace = null;
 
         if (task.getProjectId() != null) {
@@ -1051,10 +1126,13 @@ public class TaskOrchestrator {
         }
 
         String userId = project != null ? project.getOwnerId() : "default-user";
-        String resolvedModel = modelSelectionService.selectModel(task, null, eu.kalafatic.tryst.domain.model.UserRole.USER);
+        // Snapshot-first resolution: an accepted task executes with the exact
+        // harness/provider/endpoint/model recorded at acceptance. Only when no snapshot
+        // exists yet (legacy task or no resolver wired) is the scope chain consulted.
+        String resolvedModel = resolveTaskModel(task);
         if (resolvedModel == null || resolvedModel.isBlank()) {
             // Single-source-of-truth contract: when no model is selected, the task fails
-            // with an explicit configuration error. Never substitute a hardcoded model.
+            // with an explicit configuration diagnostic. Never substitute a hardcoded model.
             String message = "No AI model is selected for execution. Configure the execution "
                     + "environment (AI Environment page: provider + model) and re-submit the task.";
             lifecycleManager.transition(task, TaskStatus.FAILED, "Configuration error: no model selected", message);

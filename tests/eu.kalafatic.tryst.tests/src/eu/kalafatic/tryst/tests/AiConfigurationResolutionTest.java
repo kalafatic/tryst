@@ -1,6 +1,7 @@
 package eu.kalafatic.tryst.tests;
 
 import eu.kalafatic.tryst.core.event.EventBus;
+import eu.kalafatic.tryst.domain.ai.AIProvider;
 import eu.kalafatic.tryst.domain.ai.AiExecutionResolver;
 import eu.kalafatic.tryst.domain.ai.AiModelRegistryService;
 import eu.kalafatic.tryst.domain.ai.AiProviderRegistry;
@@ -30,6 +31,7 @@ import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -164,8 +166,160 @@ public class AiConfigurationResolutionTest {
     }
 
     @Test
-    void testGlobalConfigurationPersistsAcrossRestart() {
-        DefaultExecutionConfigurationService first = executionConfigurationService();
+    void testCrossProviderPersistedModelIsReportedUnavailable() {
+        // Regression: the persisted execution environment can pair a provider (ENR) with
+        // a model identifier discovered from another provider (Ollama). The resolver
+        // keeps the identifier verbatim (no substitution) but must report it as not
+        // available from the resolved provider, so consumers never present it as valid.
+        DefaultExecutionConfigurationService exec = executionConfigurationService();
+        DefaultAiProviderRegistry providers = providerRegistry();
+        providers.registerProvider("enr-default", "ENR Neural Runtime", "ENR",
+                "http://localhost:28780", true, null);
+        providers.registerProvider("ollama-default", "Default Ollama Endpoint", "OLLAMA",
+                "http://localhost:11434", true, null);
+        exec.saveGlobal(new ExecutionConfiguration("dcode", "enr-default", QWEN, "",
+                Map.of(), List.of(), Map.of(), Map.of(), ExecutionConfiguration.SOURCE_GLOBAL));
+        modelCatalog.publishModel(new AiModelRegistryService.PublishedModel(
+                "ollama-default:" + QWEN, "ollama-default", QWEN, QWEN,
+                4096, true, true, eu.kalafatic.tryst.domain.model.UserRole.USER,
+                java.time.Instant.now()));
+        modelCatalog.publishModel(new AiModelRegistryService.PublishedModel(
+                "enr-default:evo", "enr-default", "evo", "evo",
+                4096, true, true, eu.kalafatic.tryst.domain.model.UserRole.USER,
+                java.time.Instant.now()));
+
+        AiExecutionResolver resolver = resolver(exec, providers);
+        AiExecutionResolver.ResolvedExecution resolved = resolver.resolve(null, null);
+
+        assertEquals("enr-default", resolved.providerId());
+        assertEquals(QWEN, resolved.modelId(), "the configured identifier stays verbatim");
+        assertFalse(resolved.modelAvailable(),
+                "an Ollama-only model must never be reported as available from ENR");
+        assertFalse(resolver.isModelAvailableForProvider("enr-default", QWEN));
+        assertEquals(List.of("evo"), resolver.availableModelsForProvider("enr-default"));
+    }
+
+    @Test
+    void testProviderScopedModelSelectionIsEnforced() {
+        // Two providers publish the same identifier; each provider's selectable model
+        // space contains only its own models.
+        modelCatalog.publishModel(new AiModelRegistryService.PublishedModel(
+                "ollama-default:" + QWEN, "ollama-default", QWEN, QWEN,
+                4096, true, true, eu.kalafatic.tryst.domain.model.UserRole.USER,
+                java.time.Instant.now()));
+        modelCatalog.publishModel(new AiModelRegistryService.PublishedModel(
+                "enr-default:evo", "enr-default", "evo", "evo",
+                4096, true, true, eu.kalafatic.tryst.domain.model.UserRole.USER,
+                java.time.Instant.now()));
+
+        AiExecutionResolver resolver = resolver(executionConfigurationService(), providerRegistry());
+
+        assertEquals(List.of(QWEN), resolver.availableModelsForProvider("ollama-default"));
+        assertEquals(List.of("evo"), resolver.availableModelsForProvider("enr-default"));
+        assertTrue(resolver.hasDiscoveredCatalog("enr-default"));
+        assertFalse(resolver.hasDiscoveredCatalog("unknown-provider"));
+        assertTrue(resolver.availableModelsForProvider("unknown-provider").isEmpty());
+
+        assertTrue(resolver.isModelAvailableForProvider("enr-default", "evo"));
+        assertFalse(resolver.isModelAvailableForProvider("enr-default", QWEN),
+                "an Ollama model must never be selectable for ENR");
+        assertFalse(resolver.isModelAvailableForProvider("ollama-default", "evo"));
+    }
+
+    @Test
+    void testUnavailableModelIsNotSelectable() {
+        modelCatalog.publishModel(new AiModelRegistryService.PublishedModel(
+                "enr-default:gone", "enr-default", "gone", "gone",
+                4096, false, true, eu.kalafatic.tryst.domain.model.UserRole.USER,
+                java.time.Instant.now()));
+
+        AiExecutionResolver resolver = resolver(executionConfigurationService(), providerRegistry());
+
+        assertTrue(resolver.hasDiscoveredCatalog("enr-default"),
+                "the catalog entry exists even though the model is unavailable");
+        assertTrue(resolver.availableModelsForProvider("enr-default").isEmpty());
+        assertFalse(resolver.isModelAvailableForProvider("enr-default", "gone"),
+                "an unavailable model must not be selectable");
+    }
+
+    @Test
+    void testProviderModelNamespaceAliasIsResolved() {
+        // ENR serves a provider-qualified namespace (ollama:<model>). A configuration that
+        // stores the bare Ollama name must be recognized as available from ENR and resolved
+        // to the id ENR actually serves — without rewriting the user's configuration.
+        DefaultExecutionConfigurationService exec = executionConfigurationService();
+        DefaultAiProviderRegistry providers = providerRegistry();
+        providers.registerProvider("enr-default", "ENR Neural Runtime", "ENR",
+                "http://localhost:28780", true, new NamespaceProvider("enr-default"));
+        exec.saveGlobal(new ExecutionConfiguration("dcode", "enr-default", QWEN, "",
+                Map.of(), List.of(), Map.of(), Map.of(), ExecutionConfiguration.SOURCE_GLOBAL));
+        modelCatalog.publishModel(new AiModelRegistryService.PublishedModel(
+                "enr-default:ollama:" + QWEN, "enr-default", "ollama:" + QWEN, "ollama:" + QWEN,
+                4096, true, true, eu.kalafatic.tryst.domain.model.UserRole.USER,
+                java.time.Instant.now()));
+
+        AiExecutionResolver resolver = resolver(exec, providers);
+
+        assertEquals("ollama:" + QWEN, resolver.resolveModelIdForProvider("enr-default", QWEN));
+        assertTrue(resolver.isModelAvailableForProvider("enr-default", QWEN),
+                "the bare model name is served by ENR under its engine-qualified id");
+        assertTrue(resolver.resolve(null, null).modelAvailable());
+        assertFalse(resolver.isModelAvailableForProvider("ollama-default", "ollama:" + QWEN),
+                "provider scoping is preserved");
+        assertEquals("not-a-model", resolver.resolveModelIdForProvider("enr-default",
+                "not-a-model"), "no identifier may be invented");
+    }
+
+    /** Provider with an engine-qualified namespace (models are served as "ollama:<model>"). */
+    private static final class NamespaceProvider implements AIProvider {
+        private final String providerId;
+
+        NamespaceProvider(String providerId) {
+            this.providerId = providerId;
+        }
+
+        @Override
+        public String getProviderId() {
+            return providerId;
+        }
+
+        @Override
+        public String resolveModelIdentifier(String model) {
+            if (model == null || model.isBlank()) {
+                return model;
+            }
+            if (model.startsWith("ollama:")) {
+                return model;
+            }
+            // Only a model this provider actually serves is mapped; unknown identifiers are
+            // never rewritten (no invented ids).
+            return QWEN.equals(model) ? "ollama:" + model : model;
+        }
+
+        @Override
+        public CompletableFuture<Boolean> checkConnection() {
+            return CompletableFuture.completedFuture(true);
+        }
+
+        @Override
+        public CompletableFuture<List<ProviderModelMetadata>> listAvailableModels() {
+            return CompletableFuture.completedFuture(List.of());
+        }
+
+        @Override
+        public CompletableFuture<InferenceResponse> generateResponse(InferenceRequest request) {
+            return CompletableFuture.completedFuture(new InferenceResponse("ok", "stop", 1, 0, 1));
+        }
+
+        @Override
+        public CompletableFuture<Void> streamResponse(InferenceRequest request,
+                java.util.function.Consumer<String> chunkConsumer) {
+            return CompletableFuture.completedFuture(null);
+        }
+    }
+
+    @Test
+    void testGlobalConfigurationPersistsAcrossRestart() {        DefaultExecutionConfigurationService first = executionConfigurationService();
         first.saveGlobal(new ExecutionConfiguration("dcode", "ollama-default", QWEN, "agent-1",
                 Map.of("temperature", "0.2"), List.of(), Map.of(), Map.of(),
                 ExecutionConfiguration.SOURCE_GLOBAL));

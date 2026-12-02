@@ -1,6 +1,7 @@
 package eu.kalafatic.tryst.domain.repository;
 
 import eu.kalafatic.tryst.domain.ai.ExecutionConfiguration;
+import eu.kalafatic.tryst.domain.ai.ExecutionConfigurationSnapshot;
 
 import java.util.List;
 import java.util.Optional;
@@ -31,4 +32,19 @@ public interface ExecutionConfigurationRepository {
     void saveSnapshot(String taskId, ExecutionConfiguration resolved);
 
     Optional<ExecutionConfiguration> findSnapshot(String taskId);
+
+    /**
+     * Persists the immutable, fully resolved task snapshot (provider type, endpoint and
+     * provenance included). Never overwrites an existing snapshot with a different
+     * configuration silently: callers must use this only when materialising the task's
+     * first resolved configuration or an explicitly authorized change.
+     */
+    void saveResolvedSnapshot(ExecutionConfigurationSnapshot snapshot);
+
+    /**
+     * Loads the immutable resolved snapshot of the given task, including provider type,
+     * endpoint and the configuration provenance. Snapshots written by older versions
+     * resolve with {@code configurationVersion = 0} and empty provider metadata.
+     */
+    Optional<ExecutionConfigurationSnapshot> findResolvedSnapshot(String taskId);
 }

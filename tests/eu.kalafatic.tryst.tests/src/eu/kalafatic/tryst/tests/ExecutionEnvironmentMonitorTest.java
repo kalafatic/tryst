@@ -172,9 +172,14 @@ public class ExecutionEnvironmentMonitorTest {
 
     private static final class FakeProviderRegistry implements AiProviderRegistry {
         private volatile boolean connectionOk = true;
+        private volatile AIProvider adapter;
         private final AiProviderDescriptor descriptor = new AiProviderDescriptor(
                 "test-provider", "Test Provider", "TEST", "http://localhost:1",
                 true, "", Map.of(), java.time.Instant.now(), java.time.Instant.now());
+
+        void setAdapter(AIProvider adapter) {
+            this.adapter = adapter;
+        }
 
         void setConnectionOk(boolean ok) {
             this.connectionOk = ok;
@@ -198,7 +203,7 @@ public class ExecutionEnvironmentMonitorTest {
 
         @Override
         public Optional<AIProvider> findAdapter(String id) {
-            return Optional.empty();
+            return descriptor.id().equals(id) ? Optional.ofNullable(adapter) : Optional.empty();
         }
 
         @Override
@@ -281,10 +286,17 @@ public class ExecutionEnvironmentMonitorTest {
     }
 
     private ExecutionEnvironmentMonitor createMonitor(boolean serverOperational) {
+        // Production wiring: the monitor resolves provider/model through the single
+        // authoritative AiExecutionResolver.
+        eu.kalafatic.tryst.domain.ai.AiExecutionResolver resolver =
+                new eu.kalafatic.tryst.domain.ai.AiExecutionResolver(
+                        new TestAiFakes.StaticExecutionConfigurationService("test-model"),
+                        providerRegistry, modelRegistry);
         monitor = new ExecutionEnvironmentMonitor(
                 harnessRegistry,
                 providerRegistry,
                 modelRegistry,
+                resolver,
                 eventBus,
                 () -> serverOperational,
                 () -> serverOperational ? "Server operational" : "Server stopped",
@@ -459,9 +471,193 @@ public class ExecutionEnvironmentMonitorTest {
         databaseManager.close();
     }
 
+    // ------------------------------------------------------------------
+    // Provider-scoped readiness states
+    // ------------------------------------------------------------------
+
+    /** Provider adapter with a configurable model loading state. */
+    private static class FakeModelStateProvider implements AIProvider {
+        private final String providerId;
+        private volatile ModelLoadingState state;
+        private volatile boolean loadsExplicitly;
+
+        FakeModelStateProvider(String providerId, ModelLoadingState state, boolean loadsExplicitly) {
+            this.providerId = providerId;
+            this.state = state;
+            this.loadsExplicitly = loadsExplicitly;
+        }
+
+        void setState(ModelLoadingState state) {
+            this.state = state;
+        }
+
+        @Override
+        public String getProviderId() {
+            return providerId;
+        }
+
+        @Override
+        public CompletableFuture<Boolean> checkConnection() {
+            return CompletableFuture.completedFuture(true);
+        }
+
+        @Override
+        public CompletableFuture<List<ProviderModelMetadata>> listAvailableModels() {
+            return CompletableFuture.completedFuture(List.of(
+                    new ProviderModelMetadata("test-model", 0, "", "standard", "", "")));
+        }
+
+        @Override
+        public CompletableFuture<InferenceResponse> generateResponse(InferenceRequest request) {
+            return CompletableFuture.completedFuture(new InferenceResponse("ok", "stop", 1, 0, 1));
+        }
+
+        @Override
+        public CompletableFuture<Void> streamResponse(InferenceRequest request,
+                java.util.function.Consumer<String> chunkConsumer) {
+            return CompletableFuture.completedFuture(null);
+        }
+
+        @Override
+        public CompletableFuture<ModelLoadingState> modelLoadingState(String model) {
+            return CompletableFuture.completedFuture(state);
+        }
+
+        @Override
+        public boolean supportsExplicitModelLoading() {
+            return loadsExplicitly;
+        }
+    }
+
     @Test
-    public void testStatusChangeAndBlockedEventsArePublished(@TempDir Path tempDir) {
-        List<EnvironmentEvents.StatusChangedEvent> statusEvents = new CopyOnWriteArrayList<>();
+    public void testReadyEnvironmentReportsReadyModelReadiness() {
+        ExecutionEnvironmentMonitor m = createMonitor(true);
+        var snapshot = m.refreshNow();
+
+        assertNotNull(snapshot.aiEnvironment(), "the resolved AI environment must be reported");
+        assertEquals(ExecutionEnvironmentMonitor.ModelReadiness.READY,
+                snapshot.aiEnvironment().readiness());
+        assertEquals("test-provider", snapshot.aiEnvironment().providerId());
+        assertEquals("test-model", snapshot.aiEnvironment().modelId());
+        assertTrue(snapshot.aiEnvironment().modelAvailable());
+        assertTrue(snapshot.aiEnvironment().providerReachable());
+    }
+
+    @Test
+    public void testModelFromAnotherProviderIsNotReportedAvailable() {
+        // The selected model is published ONLY by another provider. The resolved provider
+        // has a catalog (a different model), so this is MODEL_NOT_AVAILABLE — never READY.
+        modelRegistry.removeModel("test-provider:test-model");
+        modelRegistry.publishModel(new AiModelRegistryService.PublishedModel(
+                "test-provider:other-model", "test-provider", "other-model", "Other Model",
+                4096, true, true, UserRole.USER, java.time.Instant.now()));
+        modelRegistry.publishModel(new AiModelRegistryService.PublishedModel(
+                "other-provider:test-model", "other-provider", "test-model", "Test Model",
+                4096, true, true, UserRole.USER, java.time.Instant.now()));
+
+        ExecutionEnvironmentMonitor m = createMonitor(true);
+        var snapshot = m.refreshNow();
+
+        assertFalse(snapshot.ready());
+        assertEquals(ExecutionEnvironmentMonitor.Health.UNAVAILABLE,
+                snapshot.component(ExecutionEnvironmentMonitor.ComponentId.MODEL).health());
+        assertEquals(ExecutionEnvironmentMonitor.ModelReadiness.MODEL_NOT_AVAILABLE,
+                snapshot.aiEnvironment().readiness());
+        assertFalse(snapshot.aiEnvironment().modelAvailable(),
+                "a model of another provider must never be reported as available");
+        assertTrue(snapshot.component(ExecutionEnvironmentMonitor.ComponentId.MODEL)
+                .detail().contains("MODEL_NOT_AVAILABLE"));
+    }
+
+    @Test
+    public void testUnloadedModelForLoadingProviderIsReportedAsNotLoaded() {
+        providerRegistry.setAdapter(new FakeModelStateProvider(
+                "test-provider", AIProvider.ModelLoadingState.NOT_LOADED, true));
+
+        ExecutionEnvironmentMonitor m = createMonitor(true);
+        var snapshot = m.refreshNow();
+
+        assertFalse(snapshot.ready(), "a model the provider cannot serve must block readiness");
+        assertEquals(ExecutionEnvironmentMonitor.ModelReadiness.MODEL_NOT_LOADED,
+                snapshot.aiEnvironment().readiness());
+        assertEquals(ExecutionEnvironmentMonitor.Health.DEGRADED,
+                snapshot.component(ExecutionEnvironmentMonitor.ComponentId.MODEL).health());
+        assertTrue(snapshot.problems().stream().anyMatch(p -> p.contains("not loaded")),
+                "the problem must state that the model is not loaded: " + snapshot.problems());
+    }
+
+    @Test
+    public void testLoadedModelIsReady() {
+        providerRegistry.setAdapter(new FakeModelStateProvider(
+                "test-provider", AIProvider.ModelLoadingState.LOADED, true));
+
+        ExecutionEnvironmentMonitor m = createMonitor(true);
+        var snapshot = m.refreshNow();
+
+        assertTrue(snapshot.ready());
+        assertEquals(ExecutionEnvironmentMonitor.ModelReadiness.READY,
+                snapshot.aiEnvironment().readiness());
+        assertTrue(snapshot.aiEnvironment().modelLoaded());
+    }
+
+    @Test
+    public void testEmptyProviderCatalogIsCatalogNotDiscovered() {
+        modelRegistry.removeModel("test-provider:test-model");
+        ExecutionEnvironmentMonitor m = createMonitor(true);
+        var snapshot = m.refreshNow();
+
+        assertEquals(ExecutionEnvironmentMonitor.ModelReadiness.CATALOG_NOT_DISCOVERED,
+                snapshot.aiEnvironment().readiness());
+        assertFalse(snapshot.ready());
+        assertTrue(snapshot.component(ExecutionEnvironmentMonitor.ComponentId.MODEL)
+                .detail().contains("CATALOG_NOT_DISCOVERED"));
+    }
+
+    @Test
+    public void testUnreachableProviderMakesModelReadinessProviderUnavailable() {
+        providerRegistry.setConnectionOk(false);
+        providerRegistry.setAdapter(new FakeModelStateProvider(
+                "test-provider", AIProvider.ModelLoadingState.LOADED, true));
+
+        ExecutionEnvironmentMonitor m = createMonitor(true);
+        var snapshot = m.refreshNow();
+
+        assertEquals(ExecutionEnvironmentMonitor.ModelReadiness.PROVIDER_UNAVAILABLE,
+                snapshot.aiEnvironment().readiness());
+        assertFalse(snapshot.ready());
+    }
+
+    @Test
+    public void testEngineQualifiedNamespaceSatisfiesProviderReadiness() {
+        // The resolved provider serves the selected model under an engine-qualified id
+        // (ENR: "ollama:<model>"). The model must be reported READY, never as belonging to
+        // another provider, and the provider must not be asked for the bare name.
+        modelRegistry.removeModel("test-provider:test-model");
+        modelRegistry.publishModel(new AiModelRegistryService.PublishedModel(
+                "test-provider:ollama:test-model", "test-provider", "ollama:test-model",
+                "ollama:test-model", 4096, true, true, UserRole.USER, java.time.Instant.now()));
+        providerRegistry.setAdapter(new FakeModelStateProvider(
+                "test-provider", AIProvider.ModelLoadingState.LOADED, true) {
+            @Override
+            public String resolveModelIdentifier(String model) {
+                if (model == null || model.isBlank() || model.startsWith("ollama:")) {
+                    return model;
+                }
+                return "test-model".equals(model) ? "ollama:" + model : model;
+            }
+        });
+
+        ExecutionEnvironmentMonitor m = createMonitor(true);
+        var snapshot = m.refreshNow();
+
+        assertTrue(snapshot.ready(), "the provider serves the model under its qualified id");
+        assertEquals(ExecutionEnvironmentMonitor.ModelReadiness.READY,
+                snapshot.aiEnvironment().readiness());
+        assertTrue(snapshot.aiEnvironment().modelAvailable());
+    }
+
+    @Test
+    public void testStatusChangeAndBlockedEventsArePublished(@TempDir Path tempDir) {        List<EnvironmentEvents.StatusChangedEvent> statusEvents = new CopyOnWriteArrayList<>();
         eventBus.subscribe(EnvironmentEvents.StatusChangedEvent.class, statusEvents::add);
         List<EnvironmentEvents.TaskBlockedEvent> blockedEvents = new CopyOnWriteArrayList<>();
         eventBus.subscribe(EnvironmentEvents.TaskBlockedEvent.class, blockedEvents::add);

@@ -19,8 +19,8 @@ import java.util.Objects;
  */
 public class SchemaMigrationService {
 
-    /** Latest schema version of the forward-only migration chain (V1..V22). */
-    public static final int LATEST_VERSION = 22;
+    /** Latest schema version of the forward-only migration chain (V1..V23). */
+    public static final int LATEST_VERSION = 23;
 
     public record Migration(int version, String description, List<String> sqlStatements) {}
 
@@ -941,6 +941,36 @@ public class SchemaMigrationService {
                 "CREATE INDEX IF NOT EXISTS idx_execution_results_task ON execution_results(task_id);"
         );
         migrations.add(new Migration(22, "Project coding configuration columns and operational indexes", v22Statements));
+
+        // V23: unified AI-assisted diagnostics and resolution framework. Every diagnostic
+        // occurrence keeps its structured diagnosis, evidence, recommended action and the
+        // lifecycle/resolution history. Append-only in spirit: rows are updated only for
+        // their status and history.
+        List<String> v23Statements = List.of(
+                """
+                CREATE TABLE IF NOT EXISTS diagnostics (
+                    occurrence_id TEXT PRIMARY KEY,
+                    diagnostic_id TEXT NOT NULL,
+                    task_id TEXT NOT NULL DEFAULT '',
+                    operation TEXT NOT NULL DEFAULT '',
+                    category TEXT NOT NULL,
+                    severity TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    explanation TEXT NOT NULL DEFAULT '',
+                    root_cause TEXT NOT NULL DEFAULT '',
+                    confidence TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    evidence_text TEXT NOT NULL DEFAULT '',
+                    recommended_action TEXT NOT NULL DEFAULT '',
+                    history_text TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                """,
+                "CREATE INDEX IF NOT EXISTS idx_diagnostics_task ON diagnostics(task_id);",
+                "CREATE INDEX IF NOT EXISTS idx_diagnostics_created ON diagnostics(created_at);"
+        );
+        migrations.add(new Migration(23, "AI-assisted diagnostics and resolution framework", v23Statements));
 
         return migrations;
     }

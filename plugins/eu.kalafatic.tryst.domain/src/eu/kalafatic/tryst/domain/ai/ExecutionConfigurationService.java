@@ -42,6 +42,18 @@ public interface ExecutionConfigurationService {
     Optional<ExecutionConfiguration> getSnapshot(String taskId);
 
     /**
+     * Persists the fully resolved, immutable task snapshot (provider type, endpoint and
+     * provenance included). This is the authoritative snapshot used by task execution,
+     * retries, recovery, rework and continuation.
+     */
+    void saveTaskSnapshot(ExecutionConfigurationSnapshot snapshot);
+
+    /**
+     * Loads the immutable resolved snapshot of the given task.
+     */
+    Optional<ExecutionConfigurationSnapshot> getTaskSnapshot(String taskId);
+
+    /**
      * Saves (or overwrites) a named execution-environment session.
      */
     void saveSession(String name, ExecutionConfiguration configuration);

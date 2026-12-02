@@ -121,6 +121,22 @@ public class DefaultExecutionConfigurationService implements ExecutionConfigurat
     }
 
     @Override
+    public void saveTaskSnapshot(ExecutionConfigurationSnapshot snapshot) {
+        if (snapshot == null || snapshot.taskId() == null || snapshot.taskId().isBlank()) {
+            throw new IllegalArgumentException("taskId is required");
+        }
+        repository.saveResolvedSnapshot(snapshot);
+    }
+
+    @Override
+    public Optional<ExecutionConfigurationSnapshot> getTaskSnapshot(String taskId) {
+        if (taskId == null || taskId.isBlank()) {
+            return Optional.empty();
+        }
+        return repository.findResolvedSnapshot(taskId);
+    }
+
+    @Override
     public void saveSession(String name, ExecutionConfiguration configuration) {
         if (name == null || name.isBlank()) {
             throw new IllegalArgumentException("session name is required");

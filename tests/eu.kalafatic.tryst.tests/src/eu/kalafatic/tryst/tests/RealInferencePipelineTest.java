@@ -90,7 +90,20 @@ public class RealInferencePipelineTest {
             }
             assertTrue(coordinator.getExecutionEnvironmentMonitor() == null
                             || coordinator.getExecutionEnvironmentMonitor().isReady(),
-                    "environment must be ready after configuration and harness deselection");
+                    "environment must be ready after configuration and harness deselection: "
+                            + (coordinator.getExecutionEnvironmentMonitor() == null ? "no monitor"
+                                    : coordinator.getExecutionEnvironmentMonitor().getProblems()
+                                            + " aiEnvironment="
+                                            + coordinator.getExecutionEnvironmentMonitor()
+                                                    .getSnapshot().aiEnvironment()
+                                            + " harnessSelection="
+                                            + coordinator.getConnectedApplicationRegistry()
+                                                    .getSelectedApplicationId()
+                                            + " snapshotAgeMs="
+                                            + java.time.Duration.between(
+                                                    coordinator.getExecutionEnvironmentMonitor()
+                                                            .getSnapshot().timestamp(),
+                                                    java.time.Instant.now()).toMillis()));
 
             // The resolver is the single source of truth and mirrors the selection.
             var resolved = coordinator.getAiExecutionResolver().resolve(null, null);

@@ -31,6 +31,8 @@ public class AiExecutionResolver {
     /** Resolution provenance of the selected model. */
     public static final String SOURCE_NONE = "NONE";
     public static final String SOURCE_PROVIDER_DEFAULT = "PROVIDER_DEFAULT";
+    /** Configuration materialised from the task's immutable execution snapshot. */
+    public static final String SOURCE_TASK_SNAPSHOT = "TASK_SNAPSHOT";
 
     /**
      * The fully resolved AI execution configuration.
@@ -142,8 +144,130 @@ public class AiExecutionResolver {
         );
     }
 
-    private String resolveDefaultProviderId() {
-        if (providerRegistry == null) {
+    /**
+     * The immutable execution snapshot of the given task, when one has been materialised.
+     */
+    public java.util.Optional<ExecutionConfigurationSnapshot> taskSnapshot(String taskId) {
+        if (taskId == null || taskId.isBlank() || executionConfigurationService == null) {
+            return java.util.Optional.empty();
+        }
+        try {
+            return executionConfigurationService.getTaskSnapshot(taskId);
+        } catch (Exception e) {
+            TrystLog.warn(AiExecutionResolver.class,
+                    "Task snapshot resolution failed for " + taskId + ": " + e.getMessage());
+            return java.util.Optional.empty();
+        }
+    }
+
+    /**
+     * Resolves the configuration a task <b>must</b> execute with: its immutable snapshot
+     * when one exists, otherwise the GLOBAL → PROJECT → TASK resolution.
+     *
+     * <p>This is the authoritative entry point for execution, retry, recovery, rework and
+     * continuation. Once a snapshot exists, later global/project configuration changes can
+     * no longer alter the task's provider, endpoint or model.</p>
+     */
+    public ResolvedExecution resolveForTask(String projectId, String taskId) {
+        java.util.Optional<ExecutionConfigurationSnapshot> snapshot = taskSnapshot(taskId);
+        if (snapshot.isPresent()) {
+            return fromSnapshot(snapshot.get());
+        }
+        return resolve(projectId, taskId);
+    }
+
+    /**
+     * Materialises and persists the task's immutable configuration snapshot the first
+     * time the task is accepted or claimed, and returns the effective resolution.
+     *
+     * <p>No snapshot is written when no model can be resolved: an unusable environment
+     * must never be pinned to a task — the task fails with an actionable configuration
+     * error instead, and a later explicit configuration enables a valid snapshot.</p>
+     */
+    public ResolvedExecution snapshotTaskConfiguration(String projectId, String taskId) {
+        if (taskId == null || taskId.isBlank()) {
+            return resolve(projectId, null);
+        }
+        java.util.Optional<ExecutionConfigurationSnapshot> existing = taskSnapshot(taskId);
+        if (existing.isPresent()) {
+            return fromSnapshot(existing.get());
+        }
+        return materializeTaskSnapshot(projectId, taskId, resolve(projectId, taskId));
+    }
+
+    /**
+     * Explicitly re-materialises the task snapshot from the current scope chain. This is
+     * the ONLY way a persisted configuration change may alter an existing task's
+     * environment: it must be triggered by an explicit, user-authorized action (for
+     * example applying a per-task execution environment override).
+     */
+    public ResolvedExecution refreshTaskSnapshot(String projectId, String taskId) {
+        if (taskId == null || taskId.isBlank()) {
+            return resolve(projectId, null);
+        }
+        return materializeTaskSnapshot(projectId, taskId, resolve(projectId, taskId));
+    }
+
+    private ResolvedExecution materializeTaskSnapshot(String projectId, String taskId,
+            ResolvedExecution resolved) {
+        if (resolved == null || !resolved.hasModel() || executionConfigurationService == null) {
+            return resolved;
+        }
+        ExecutionConfiguration configuration;
+        try {
+            configuration = executionConfigurationService.resolve(projectId, taskId);
+        } catch (Exception e) {
+            configuration = ExecutionConfiguration.empty(ExecutionConfiguration.SOURCE_GLOBAL);
+        }
+        ExecutionConfigurationSnapshot snapshot = ExecutionConfigurationSnapshot.of(
+                taskId, resolved, configuration, java.time.Instant.now());
+        try {
+            executionConfigurationService.saveTaskSnapshot(snapshot);
+        } catch (Exception e) {
+            TrystLog.error(AiExecutionResolver.class,
+                    "Could not persist task configuration snapshot for " + taskId + ": "
+                            + e.getMessage(), e);
+            return resolved;
+        }
+        TrystLog.info(AiExecutionResolver.class,
+                "Task configuration snapshot persisted: task=" + taskId
+                        + " provider=" + snapshot.providerId()
+                        + " type=" + snapshot.providerType()
+                        + " endpoint=" + snapshot.endpoint()
+                        + " model=" + snapshot.modelId()
+                        + " version=" + snapshot.configurationVersion()
+                        + " source=" + snapshot.source());
+        return fromSnapshot(snapshot);
+    }
+
+    /**
+     * Materialises a resolution from a persisted task snapshot. Provider enablement and
+     * current catalog availability are live properties and are therefore re-evaluated;
+     * the harness, provider, endpoint and model remain exactly the recorded ones.
+     */
+    private ResolvedExecution fromSnapshot(ExecutionConfigurationSnapshot snapshot) {
+        AiProviderDescriptor descriptor = resolveProviderDescriptor(snapshot.providerId());
+        boolean enabled = descriptor == null || descriptor.enabled();
+        String providerType = !snapshot.providerType().isBlank()
+                ? snapshot.providerType() : (descriptor != null ? descriptor.type() : "");
+        String endpoint = !snapshot.endpoint().isBlank()
+                ? snapshot.endpoint() : (descriptor != null ? descriptor.endpoint() : "");
+        boolean available = snapshot.modelId().isBlank()
+                || isModelKnownForProvider(snapshot.providerId(), snapshot.modelId());
+        return new ResolvedExecution(
+                snapshot.harnessId(),
+                snapshot.providerId(),
+                providerType,
+                endpoint,
+                enabled,
+                snapshot.modelId(),
+                snapshot.agentProfileId(),
+                snapshot.executionParameters(),
+                SOURCE_TASK_SNAPSHOT,
+                available);
+    }
+
+    private String resolveDefaultProviderId() {        if (providerRegistry == null) {
             return "";
         }
         try {
@@ -183,7 +307,9 @@ public class AiExecutionResolver {
 
     /**
      * Whether the given model identifier is present in the discovered catalog of the
-     * given provider. Exact identifier comparison — no normalization.
+     * given provider. Exact identifier comparison, plus the provider's own identifier
+     * resolution (ENR maps a bare model name to its engine-qualified catalog id) — no
+     * normalization beyond what the provider itself declares.
      */
     public boolean isModelKnownForProvider(String providerId, String modelId) {
         if (modelId == null || modelId.isBlank() || modelCatalog == null) {
@@ -195,6 +321,34 @@ public class AiExecutionResolver {
         } catch (Exception e) {
             return false;
         }
+        if (matchesCatalog(models, providerId, modelId)) {
+            return true;
+        }
+        String resolved = resolveModelIdForProvider(providerId, modelId);
+        return !resolved.equals(modelId) && matchesCatalog(models, providerId, resolved);
+    }
+
+    /**
+     * Resolves the identifier through the provider's own model namespace (for example
+     * ENR's {@code ollama:<model>} / {@code evo-native:<file>} ids). Returns the input
+     * unchanged when the provider has no adapter or declares no mapping.
+     */
+    public String resolveModelIdForProvider(String providerId, String modelId) {
+        if (modelId == null || modelId.isBlank() || providerRegistry == null) {
+            return modelId;
+        }
+        try {
+            return providerRegistry.findAdapter(providerId)
+                    .map(adapter -> adapter.resolveModelIdentifier(modelId))
+                    .filter(resolved -> resolved != null && !resolved.isBlank())
+                    .orElse(modelId);
+        } catch (Exception e) {
+            return modelId;
+        }
+    }
+
+    private static boolean matchesCatalog(List<AiModelRegistryService.PublishedModel> models,
+            String providerId, String modelId) {
         for (AiModelRegistryService.PublishedModel model : models) {
             if (Objects.equals(model.providerId(), providerId)
                     && model.modelIdentifier() != null
@@ -203,5 +357,65 @@ public class AiExecutionResolver {
             }
         }
         return false;
+    }
+
+    /**
+     * Whether the given provider's own catalog has been discovered at all (it lists at
+     * least one model, available or not). When it has not, provider-scoped validation is
+     * impossible and callers must not treat a selection as invalid.
+     */
+    public boolean hasDiscoveredCatalog(String providerId) {
+        if (providerId == null || providerId.isBlank() || modelCatalog == null) {
+            return false;
+        }
+        try {
+            return !modelCatalog.getModelsForProvider(providerId).isEmpty();
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /**
+     * The exact identifiers of the given provider's own published and currently
+     * available models. This is the authoritative, provider-scoped model selection
+     * space: a model of another provider is never part of it.
+     */
+    public List<String> availableModelsForProvider(String providerId) {
+        if (providerId == null || providerId.isBlank() || modelCatalog == null) {
+            return List.of();
+        }
+        List<AiModelRegistryService.PublishedModel> models;
+        try {
+            models = modelCatalog.getModelsForProvider(providerId);
+        } catch (Exception e) {
+            return List.of();
+        }
+        List<String> identifiers = new java.util.ArrayList<>();
+        for (AiModelRegistryService.PublishedModel model : models) {
+            String identifier = model.modelIdentifier();
+            if (model.available() && model.published() && identifier != null
+                    && !identifier.isBlank() && !identifiers.contains(identifier)) {
+                identifiers.add(identifier);
+            }
+        }
+        return List.copyOf(identifiers);
+    }
+
+    /**
+     * Whether the identifier is one of the given provider's own currently available
+     * models. Provider-scoped comparison that honours the provider's identifier namespace:
+     * the same identifier discovered from a different provider does not qualify, while a
+     * bare name served under a provider-qualified id (ENR {@code ollama:<model>}) does.
+     */
+    public boolean isModelAvailableForProvider(String providerId, String modelId) {
+        if (modelId == null || modelId.isBlank()) {
+            return false;
+        }
+        List<String> available = availableModelsForProvider(providerId);
+        if (available.contains(modelId)) {
+            return true;
+        }
+        String resolved = resolveModelIdForProvider(providerId, modelId);
+        return !resolved.equals(modelId) && available.contains(resolved);
     }
 }

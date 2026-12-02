@@ -119,6 +119,15 @@ public final class TestAiFakes {
         }
 
         @Override
+        public void saveTaskSnapshot(eu.kalafatic.tryst.domain.ai.ExecutionConfigurationSnapshot snapshot) {}
+
+        @Override
+        public Optional<eu.kalafatic.tryst.domain.ai.ExecutionConfigurationSnapshot> getTaskSnapshot(
+                String taskId) {
+            return Optional.empty();
+        }
+
+        @Override
         public void saveSession(String name, ExecutionConfiguration configuration) {}
 
         @Override

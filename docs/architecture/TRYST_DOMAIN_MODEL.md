@@ -118,7 +118,7 @@ All domain models reside in `eu.kalafatic.tryst.domain.model` and adhere to stri
 - `GitCommitRecord`: Authoritative Git commit metadata capturing commit hash, review ID, task ID, project ID, revision number, authorizer ID, commit message, content fingerprint, branch, files changed count, status (`COMMITTED`, `PUSHED`, `FAILED`), and timestamps (`committedAt`, `pushedAt`).
 
 ### 1.7 AI Development Execution Subsystem (`eu.kalafatic.tryst.domain.ai`)
-- `AIProvider`: Transport protocol abstraction separating LLM communication (tags, chat, streaming, timeouts) from agent logic.
+- `AIProvider`: Transport protocol abstraction separating LLM communication (tags, chat, streaming, timeouts) from agent logic. Declares the provider's own model namespace (`resolveModelIdentifier`) and model loading semantics (`modelLoadingState`, `supportsExplicitModelLoading`).
 - `ModelRegistry`: Contract for model lookup, provider registration, and role-filtered publication.
 - `ModelSelectionService`: Strategy service to resolve optimal AI models for tasks based on user role and availability.
 - `PromptContextBuilder`: Assembles token-budgeted prompts containing repository structure, file snippets, and conventions.
@@ -128,6 +128,16 @@ All domain models reside in `eu.kalafatic.tryst.domain.model` and adhere to stri
 - `CodeChangeExecutor`: Executes file modifications strictly bounded within authorized workspace sandboxes and tracks modified files.
 - `ResultValidator`: Verifies build compilation and test verification stages with failure classification.
 - `AiFailureClassification`: Detailed failure taxonomy (`TIMEOUT`, `CANCELLATION`, `BUILD_FAILURE`, `TEST_FAILURE`, `CONTEXT_LIMIT_EXCEEDED`, `MODEL_UNAVAILABLE`, etc.).
+- `AiExecutionResolver`: Single authoritative resolution of harness/provider/endpoint/model (GLOBAL → PROJECT → TASK) and of the immutable per-task execution snapshot (`ExecutionConfigurationSnapshot`). Task execution, retry, recovery and rework resolve snapshot-first; only an explicit authorized action (`refreshTaskSnapshot`) may change an accepted task's environment.
+- `ExecutionConfigurationSnapshot`: Immutable record of the environment a task executes with — harness id, provider id and type, model id, endpoint, agent profile, inference parameters, provenance source and snapshot schema version.
+- Provider model namespaces: a provider may serve a qualified namespace (ENR publishes `ollama:<model>`, `evo-native:<file>` and `llama-cpp:<file>`). `AiExecutionResolver` resolves availability through the provider's own namespace, so a stored bare identifier (for example an Ollama model name) is recognised and served as the provider's canonical id without rewriting the user's configuration.
+
+### 1.8 Diagnostics and Resolution (`eu.kalafatic.tryst.domain.diagnostics`)
+- `Diagnostic` / `DiagnosticEvidence` / `ResolutionAction`: Structured diagnosis (observed vs expected state, root cause with explicit confidence, evidence, recommended and alternative solutions) and declarative resolution actions (risk, approval requirement, parameters).
+- `DiagnosticRule` / `DiagnosticEngine`: Deterministic, UI-independent rule evaluation with an explicit `UNKNOWN` fallback; a failing rule never breaks diagnosis.
+- `DiagnosticService`: Diagnoses, persists the lifecycle and executes only user-approved resolution actions through registered `ResolutionActionExecutor`s. The failed operation is re-run to verify a fix.
+- `AiDiagnosticExplainer`: Optional AI explanation layer; returns nothing when no provider/model is usable and never replaces the deterministic diagnosis.
+- `AiDiagnosticRules` / `GeneralDiagnosticRules`: Rule sets for AI provider/model/inference and for repository, Git, harness, sandbox, build and resource failures.
 
 ---
 

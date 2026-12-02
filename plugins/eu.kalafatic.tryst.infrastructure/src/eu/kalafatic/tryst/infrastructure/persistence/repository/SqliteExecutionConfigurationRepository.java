@@ -2,6 +2,7 @@ package eu.kalafatic.tryst.infrastructure.persistence.repository;
 
 import eu.kalafatic.tryst.core.error.TrystInfrastructureException;
 import eu.kalafatic.tryst.domain.ai.ExecutionConfiguration;
+import eu.kalafatic.tryst.domain.ai.ExecutionConfigurationSnapshot;
 import eu.kalafatic.tryst.domain.repository.ExecutionConfigurationRepository;
 import eu.kalafatic.tryst.infrastructure.persistence.SqliteDatabaseManager;
 import eu.kalafatic.tryst.infrastructure.persistence.TrystJson;
@@ -160,6 +161,124 @@ public class SqliteExecutionConfigurationRepository
                         "Failed to load task execution snapshot", e);
             }
         }
+    }
+
+    @Override
+    public void saveResolvedSnapshot(ExecutionConfigurationSnapshot snapshot) {
+        Objects.requireNonNull(snapshot, "snapshot must not be null");
+        Objects.requireNonNull(snapshot.taskId(), "taskId must not be null");
+        String sql = """
+            INSERT INTO task_execution_snapshots (task_id, config_json, created_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(task_id) DO UPDATE SET
+                config_json = excluded.config_json,
+                created_at = excluded.created_at
+        """;
+        synchronized (databaseManager.getLock()) {
+            Connection conn = databaseManager.getConnection();
+            try (PreparedStatement pstmt = conn.prepareStatement(sql)) {
+                pstmt.setString(1, snapshot.taskId());
+                pstmt.setString(2, writeSnapshot(snapshot));
+                pstmt.setString(3, snapshot.resolvedAt().toString());
+                pstmt.executeUpdate();
+            } catch (SQLException e) {
+                throw new TrystInfrastructureException(
+                        "Failed to save resolved task execution snapshot", e);
+            }
+        }
+    }
+
+    @Override
+    public Optional<ExecutionConfigurationSnapshot> findResolvedSnapshot(String taskId) {
+        if (taskId == null || taskId.isBlank()) {
+            return Optional.empty();
+        }
+        String sql = """
+            SELECT config_json, created_at FROM task_execution_snapshots WHERE task_id = ?
+        """;
+        synchronized (databaseManager.getLock()) {
+            Connection conn = databaseManager.getConnection();
+            try (PreparedStatement pstmt = conn.prepareStatement(sql)) {
+                pstmt.setString(1, taskId);
+                try (ResultSet rs = pstmt.executeQuery()) {
+                    if (!rs.next()) {
+                        return Optional.empty();
+                    }
+                    return Optional.of(readSnapshot(taskId, rs.getString(1), rs.getString(2)));
+                }
+            } catch (SQLException e) {
+                throw new TrystInfrastructureException(
+                        "Failed to load resolved task execution snapshot", e);
+            }
+        }
+    }
+
+    /**
+     * Extended flat encoding of a resolved snapshot. The scalar configuration keys are
+     * identical to {@link #writeConfiguration(ExecutionConfiguration)} so that consumers
+     * of the legacy snapshot format keep working; the provenance keys are additive.
+     */
+    private static String writeSnapshot(ExecutionConfigurationSnapshot snapshot) {
+        Map<String, String> flat = new LinkedHashMap<>();
+        flat.put("harnessId", nullToEmpty(snapshot.harnessId()));
+        flat.put("providerId", nullToEmpty(snapshot.providerId()));
+        flat.put("providerType", nullToEmpty(snapshot.providerType()));
+        flat.put("modelId", nullToEmpty(snapshot.modelId()));
+        flat.put("endpoint", nullToEmpty(snapshot.endpoint()));
+        flat.put("agentProfileId", nullToEmpty(snapshot.agentProfileId()));
+        flat.put("source", snapshot.source());
+        flat.put("configurationVersion", String.valueOf(snapshot.configurationVersion()));
+        flat.put("resolvedAt", snapshot.resolvedAt().toString());
+        snapshot.executionParameters().forEach((k, v) -> flat.put("param." + k, v));
+        flat.put("toolPermissions", TrystJson.writeStringList(snapshot.toolPermissions()));
+        snapshot.resourceLimits().forEach((k, v) -> flat.put("limit." + k, v));
+        snapshot.harnessSettings().forEach((k, v) -> flat.put("harness." + k, v));
+        return TrystJson.writeStringMap(flat);
+    }
+
+    private static ExecutionConfigurationSnapshot readSnapshot(String taskId, String json,
+            String createdAt) {
+        Map<String, String> flat = TrystJson.readStringMap(json);
+        Map<String, String> parameters = new LinkedHashMap<>();
+        Map<String, String> limits = new LinkedHashMap<>();
+        Map<String, String> settings = new LinkedHashMap<>();
+        for (Map.Entry<String, String> entry : flat.entrySet()) {
+            if (entry.getKey().startsWith("param.")) {
+                parameters.put(entry.getKey().substring("param.".length()), entry.getValue());
+            } else if (entry.getKey().startsWith("limit.")) {
+                limits.put(entry.getKey().substring("limit.".length()), entry.getValue());
+            } else if (entry.getKey().startsWith("harness.")) {
+                settings.put(entry.getKey().substring("harness.".length()), entry.getValue());
+            }
+        }
+        int version = 0;
+        try {
+            version = Integer.parseInt(flat.getOrDefault("configurationVersion", "0"));
+        } catch (NumberFormatException ignored) {
+            version = 0;
+        }
+        java.time.Instant resolvedAt;
+        try {
+            resolvedAt = java.time.Instant.parse(
+                    flat.getOrDefault("resolvedAt", createdAt == null ? "" : createdAt));
+        } catch (Exception e) {
+            resolvedAt = java.time.Instant.EPOCH;
+        }
+        return new ExecutionConfigurationSnapshot(
+                taskId,
+                version,
+                flat.getOrDefault("harnessId", ""),
+                flat.getOrDefault("providerId", ""),
+                flat.getOrDefault("providerType", ""),
+                flat.getOrDefault("modelId", ""),
+                flat.getOrDefault("endpoint", ""),
+                flat.getOrDefault("agentProfileId", ""),
+                parameters,
+                TrystJson.readStringList(flat.getOrDefault("toolPermissions", "[]")),
+                limits,
+                settings,
+                flat.getOrDefault("source", ExecutionConfiguration.SOURCE_EXECUTION),
+                resolvedAt);
     }
 
     private static String writeConfiguration(ExecutionConfiguration configuration) {

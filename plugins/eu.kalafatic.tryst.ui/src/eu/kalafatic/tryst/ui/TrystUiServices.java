@@ -235,6 +235,25 @@ public final class TrystUiServices {
         return getService(eu.kalafatic.tryst.domain.ai.AiExecutionResolver.class);
     }
 
+    /** Unified AI-assisted diagnostics and resolution service. */
+    public static eu.kalafatic.tryst.domain.diagnostics.DiagnosticService getDiagnosticService() {
+        var appCoord = eu.kalafatic.tryst.application.TrystApplication.getCoordinator();
+        if (appCoord != null && appCoord.getDiagnosticService() != null) {
+            return appCoord.getDiagnosticService();
+        }
+        return getService(eu.kalafatic.tryst.domain.diagnostics.DiagnosticService.class);
+    }
+
+    /** Optional AI explanation layer for diagnostics (may be unavailable). */
+    public static eu.kalafatic.tryst.domain.diagnostics.AiDiagnosticExplainer
+            getAiDiagnosticExplainer() {
+        var appCoord = eu.kalafatic.tryst.application.TrystApplication.getCoordinator();
+        if (appCoord != null && appCoord.getAiDiagnosticExplainer() != null) {
+            return appCoord.getAiDiagnosticExplainer();
+        }
+        return getService(eu.kalafatic.tryst.domain.diagnostics.AiDiagnosticExplainer.class);
+    }
+
     public static eu.kalafatic.tryst.domain.harness.ConnectedApplicationRegistry
             getConnectedApplicationRegistry() {
         var appCoord = eu.kalafatic.tryst.application.TrystApplication.getCoordinator();

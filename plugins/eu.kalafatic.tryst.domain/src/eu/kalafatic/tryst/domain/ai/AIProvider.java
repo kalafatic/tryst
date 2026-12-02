@@ -100,6 +100,52 @@ public interface AIProvider {
     }
 
     /**
+     * Loading state of a model in the provider's inference backend.
+     *
+     * <p>Providers whose inference surface only serves explicitly loaded models (ENR)
+     * report {@link ModelLoadingState#NOT_LOADED} for a model that exists but cannot be
+     * served yet. Providers that load on demand (Ollama) report
+     * {@link ModelLoadingState#NOT_SUPPORTED} or {@link ModelLoadingState#UNKNOWN}; a task
+     * must never be blocked merely because such a provider does not pre-load models.</p>
+     */
+    default CompletableFuture<ModelLoadingState> modelLoadingState(String model) {
+        return CompletableFuture.completedFuture(ModelLoadingState.UNKNOWN);
+    }
+
+    /** Loading state of a model in the provider's inference backend. */
+    enum ModelLoadingState {
+        /** The model is loaded and ready to serve inference. */
+        LOADED,
+        /** The model exists but is not loaded; inference would be rejected. */
+        NOT_LOADED,
+        /** The provider loads models on demand; pre-loading is not applicable. */
+        NOT_SUPPORTED,
+        /** The state could not be determined. */
+        UNKNOWN
+    }
+
+    /**
+     * Whether this provider requires and supports explicit model loading. Used by the
+     * diagnostic framework to offer a "load model" resolution only where it is real.
+     */
+    default boolean supportsExplicitModelLoading() {
+        return false;
+    }
+
+    /**
+     * Resolves a configured/requested model identifier to the exact identifier this
+     * provider serves.
+     *
+     * <p>Providers whose model namespace is qualified resolve a bare identifier to their
+     * own canonical form using their discovered catalog (ENR serves {@code ollama:<model>},
+     * {@code evo-native:<file>} and {@code llama-cpp:<file>}). The method must never invent
+     * an identifier: when no catalog entry matches, the input is returned unchanged.</p>
+     */
+    default String resolveModelIdentifier(String model) {
+        return model;
+    }
+
+    /**
      * Unloads a model from the inference backend's memory (releases resources).
      */
     default CompletableFuture<Boolean> unloadModel(String model) {

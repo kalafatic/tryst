@@ -28,10 +28,21 @@ public class EnrProvider implements AIProvider {
     public static final String SYS_ENR_ENDPOINT = "tryst.enr.endpoint";
     public static final String DEFAULT_ENDPOINT = "http://localhost:28780";
 
+    /** Deterministic engine namespace preference when several engines serve one name. */
+    private static final List<String> ENGINE_PRIORITY =
+            List.of("ollama", "evo-native", "llama-cpp");
+
     private final String providerId;
     private final String endpoint;
     private final Duration timeout;
     private final HttpClient httpClient;
+    /**
+     * Model identifiers published by the last successful discovery. ENR exposes one
+     * namespace per engine ({@code ollama:<model>}, {@code evo-native:<file>},
+     * {@code llama-cpp:<file>}); the catalog is needed to resolve a bare configured
+     * identifier to the id ENR actually serves.
+     */
+    private volatile List<String> catalogIds = List.of();
 
     public EnrProvider() {
         this(PROVIDER_ID, resolveEndpoint(), Duration.ofSeconds(120));
@@ -128,6 +139,13 @@ public class EnrProvider implements AIProvider {
                     }
                     index = endQuote + 1;
                 }
+                // Publish the parsed namespace for identifier resolution. The cache is
+                // replaced atomically after a complete, successful discovery.
+                List<String> ids = new ArrayList<>(models.size());
+                for (ProviderModelMetadata model : models) {
+                    ids.add(model.name());
+                }
+                this.catalogIds = List.copyOf(ids);
                 return models;
             } catch (Exception e) {
                 throw new TrystInfrastructureException(
@@ -136,11 +154,70 @@ public class EnrProvider implements AIProvider {
         });
     }
 
+    /**
+     * ENR model namespace resolution. ENR publishes one namespace per engine
+     * ({@code ollama:<model>}, {@code evo-native:<file>}, {@code llama-cpp:<file>}) and its
+     * chat surface requires the engine-qualified identifier. A configuration that stores a
+     * bare model name (for example an Ollama identifier such as
+     * {@code hf.co/Qwen/Qwen3-14B-GGUF:Q4_K_M}) is mapped to the catalog id ENR actually
+     * serves. No identifier is ever invented: an unmatched value is returned unchanged.
+     */
+    @Override
+    public String resolveModelIdentifier(String model) {
+        if (model == null || model.isBlank()) {
+            return model;
+        }
+        List<String> ids = catalogIds;
+        if (ids.isEmpty()) {
+            return model;
+        }
+        String trimmed = model.trim();
+        if (ids.contains(trimmed)) {
+            return trimmed;
+        }
+        // Bare model name → its engine-qualified catalog id.
+        for (String engine : ENGINE_PRIORITY) {
+            String candidate = engine + ":" + trimmed;
+            if (ids.contains(candidate)) {
+                return candidate;
+            }
+        }
+        int colon = trimmed.indexOf(':');
+        if (colon > 0) {
+            String suffix = trimmed.substring(colon + 1);
+            if (!suffix.isBlank()) {
+                // A qualified id whose engine prefix is stale/unknown: find the catalog id
+                // that serves the same model name.
+                for (String engine : ENGINE_PRIORITY) {
+                    String candidate = engine + ":" + suffix;
+                    if (ids.contains(candidate)) {
+                        return candidate;
+                    }
+                }
+                for (String id : ids) {
+                    int split = id.indexOf(':');
+                    if (split > 0 && id.substring(split + 1).equals(suffix)) {
+                        return id;
+                    }
+                }
+            }
+        }
+        // An unqualified file name served by a file-based engine.
+        for (String id : ids) {
+            int split = id.indexOf(':');
+            if (split > 0 && id.substring(split + 1).equals(trimmed)) {
+                return id;
+            }
+        }
+        return model;
+    }
+
     @Override
     public CompletableFuture<InferenceResponse> generateResponse(InferenceRequest request) {
         return CompletableFuture.supplyAsync(() -> {
+            String model = resolveModelIdentifier(request.model());
             try {
-                String payload = buildChatPayload(request);
+                String payload = buildChatPayload(request, model);
                 HttpRequest httpRequest = HttpRequest.newBuilder()
                         .uri(URI.create(endpoint + "/enr/v1/chat"))
                         .header("Content-Type", "application/json")
@@ -151,8 +228,8 @@ public class EnrProvider implements AIProvider {
                 HttpResponse<String> response = httpClient.send(httpRequest,
                         HttpResponse.BodyHandlers.ofString());
                 if (response.statusCode() != 200) {
-                    throw new TrystInfrastructureException("ENR chat failed with HTTP "
-                            + response.statusCode() + ": " + response.body());
+                    throw new TrystInfrastructureException(
+                            chatError(response.statusCode(), response.body(), model));
                 }
                 String content = extractJsonString(response.body(), "content");
                 String finishReason = extractJsonString(response.body(), "finishReason");
@@ -168,12 +245,122 @@ public class EnrProvider implements AIProvider {
         });
     }
 
+    /**
+     * Queries the ENR family surface for the loading state of a model:
+     * {@code GET /enr/v1/models/{id}} returns 200 for a loaded model and 404 when it is
+     * not loaded. The loading state is a hard execution prerequisite for ENR: the chat
+     * surface rejects any model that has not been loaded.
+     */
+    @Override
+    public CompletableFuture<ModelLoadingState> modelLoadingState(String requestedModel) {
+        return CompletableFuture.supplyAsync(() -> {
+            String model = resolveModelIdentifier(requestedModel);
+            if (model == null || model.isBlank()) {
+                return ModelLoadingState.UNKNOWN;
+            }
+            try {
+                HttpRequest request = HttpRequest.newBuilder()
+                        .uri(URI.create(endpoint + "/enr/v1/models/" + encodeId(model)))
+                        .timeout(Duration.ofSeconds(15))
+                        .GET().build();
+                HttpResponse<String> response = httpClient.send(request,
+                        HttpResponse.BodyHandlers.ofString());
+                if (response.statusCode() == 200) {
+                    return ModelLoadingState.LOADED;
+                }
+                if (response.statusCode() == 404) {
+                    return ModelLoadingState.NOT_LOADED;
+                }
+                TrystLog.warn(EnrProvider.class,
+                        "ENR model state probe returned HTTP " + response.statusCode()
+                                + " for model " + model);
+                return ModelLoadingState.UNKNOWN;
+            } catch (Exception e) {
+                TrystLog.warn(EnrProvider.class,
+                        "ENR model state probe failed for model " + model + ": " + e.getMessage());
+                return ModelLoadingState.UNKNOWN;
+            }
+        });
+    }
+
+    /**
+     * Loads a model into the ENR runtime via {@code POST /enr/v1/models/{id}/load}.
+     * Only models present in ENR's model directories can be loaded; the error code and
+     * message returned by ENR are preserved for diagnostics.
+     */
+    @Override
+    public CompletableFuture<Boolean> loadModel(String model) {
+        return postModelAction(resolveModelIdentifier(model), "load");
+    }
+
+    /**
+     * Unloads a model from the ENR runtime via {@code POST /enr/v1/models/{id}/unload}.
+     * ENR rejects unloading a model with active sessions (HTTP 409) unless forced; the
+     * failure is reported with ENR's own code and message.
+     */
+    @Override
+    public CompletableFuture<Boolean> unloadModel(String model) {
+        return postModelAction(resolveModelIdentifier(model), "unload");
+    }
+
+    @Override
+    public boolean supportsExplicitModelLoading() {
+        return true;
+    }
+
+    private CompletableFuture<Boolean> postModelAction(String model, String action) {
+        return CompletableFuture.supplyAsync(() -> {
+            if (model == null || model.isBlank()) {
+                throw new TrystInfrastructureException(
+                        "ENR " + action + " requires an explicit model identifier; none was provided.");
+            }
+            try {
+                HttpRequest request = HttpRequest.newBuilder()
+                        .uri(URI.create(endpoint + "/enr/v1/models/" + encodeId(model)
+                                + "/" + action))
+                        .header("Content-Type", "application/json")
+                        .timeout(timeout)
+                        .POST(HttpRequest.BodyPublishers.ofString("{}"))
+                        .build();
+                HttpResponse<String> response = httpClient.send(request,
+                        HttpResponse.BodyHandlers.ofString());
+                if (response.statusCode() == 200) {
+                    return true;
+                }
+                throw new TrystInfrastructureException(
+                        modelActionError(action, response.statusCode(), response.body(), model));
+            } catch (TrystInfrastructureException e) {
+                throw e;
+            } catch (Exception e) {
+                throw new TrystInfrastructureException("ENR model " + action
+                        + " failed for '" + model + "': " + e.getMessage(), e);
+            }
+        });
+    }
+
+    private String modelActionError(String action, int statusCode, String body, String model) {
+        TrystLog.error(EnrProvider.class,
+                "ENR model " + action + " error HTTP " + statusCode + ": " + body);
+        String code = extractJsonString(body, "code");
+        String message = extractJsonString(body, "message");
+        return "ENR could not " + action + " model '" + model + "' (HTTP " + statusCode + ")."
+                + (code == null || code.isBlank() ? "" : "\nENR error: " + code
+                        + (message == null || message.isBlank() ? "" : " — " + message))
+                + "\nEndpoint: " + endpoint;
+    }
+
+    /** Percent-encodes a model id so ids containing '/' stay a single path segment. */
+    private static String encodeId(String model) {
+        return java.net.URLEncoder.encode(model, java.nio.charset.StandardCharsets.UTF_8)
+                .replace("+", "%20");
+    }
+
     @Override
     public CompletableFuture<Void> streamResponse(InferenceRequest request,
-            Consumer<String> chunkConsumer) {
-        return CompletableFuture.runAsync(() -> {
+            Consumer<String> chunkConsumer) {        return CompletableFuture.runAsync(() -> {
+            String model = resolveModelIdentifier(request.model());
             try {
-                String payload = buildChatPayload(request);
+                String payload = buildChatPayload(request, model);
                 HttpRequest httpRequest = HttpRequest.newBuilder()
                         .uri(URI.create(endpoint + "/enr/v1/chat/stream"))
                         .header("Content-Type", "application/json")
@@ -183,9 +370,12 @@ public class EnrProvider implements AIProvider {
                 HttpResponse<java.util.stream.Stream<String>> response =
                         httpClient.send(httpRequest, HttpResponse.BodyHandlers.ofLines());
                 if (response.statusCode() != 200) {
+                    String body;
+                    try (java.util.stream.Stream<String> lines = response.body()) {
+                        body = lines.limit(20).collect(java.util.stream.Collectors.joining("\n"));
+                    }
                     throw new TrystInfrastructureException(
-                            "ENR streaming chat failed with HTTP "
-                                    + response.statusCode());
+                            chatError(response.statusCode(), body, model));
                 }
                 try (java.util.stream.Stream<String> lines = response.body()) {
                     lines.forEach(line -> {
@@ -212,7 +402,38 @@ public class EnrProvider implements AIProvider {
         });
     }
 
-    private String buildChatPayload(InferenceRequest request) {
+    /**
+     * Builds a differentiated ENR chat error message. The ENR family surface rejects a
+     * model it has not loaded with HTTP 400 {@code VALIDATION_FAILED} (or 404
+     * {@code NOT_FOUND}); that is a model-configuration problem, not a connectivity
+     * failure, and must be reported as such with the exact model and endpoint.
+     */
+    private String chatError(int statusCode, String body, String model) {
+        TrystLog.error(EnrProvider.class,
+                "ENR inference error HTTP " + statusCode + ": " + body);
+        String message = extractJsonString(body, "message");
+        String code = extractJsonString(body, "code");
+        boolean modelProblem = statusCode == 400 || statusCode == 404;
+        if (modelProblem) {
+            return "ENR is reachable, but it rejected the inference request.\n\n"
+                    + "Selected model: " + (model == null || model.isBlank() ? "(none)" : model)
+                    + "\nEndpoint: " + endpoint
+                    + (code == null || code.isBlank() ? "" : "\nENR error: " + code
+                            + (message == null || message.isBlank() ? "" : " — " + message))
+                    + "\n\nENR only serves models it has loaded, and the model must belong to "
+                    + "this provider's discovered model list. Select one of the provider's "
+                    + "models, or load the model in ENR and refresh the model list.";
+        }
+        return "ENR chat failed with HTTP " + statusCode + ": " + body;
+    }
+
+    private String buildChatPayload(InferenceRequest request, String model) {
+        if (model == null || model.isBlank()) {
+            // No implicit default: an unconfigured model is a configuration error, never
+            // a silently substituted hardcoded model.
+            throw new TrystInfrastructureException(
+                    "ENR inference requires an explicitly selected model; no model was provided.");
+        }
         StringBuilder messages = new StringBuilder();
         for (ChatMessage message : request.messages()) {
             if (messages.length() > 0) {
@@ -222,8 +443,6 @@ public class EnrProvider implements AIProvider {
                     .append("\",\"content\":\"").append(escapeJson(message.content()))
                     .append("\"}");
         }
-        String model = request.model() == null || request.model().isBlank()
-                ? "llama3.2:3b" : request.model();
         return "{\"model\":\"" + escapeJson(model) + "\",\"messages\":["
                 + messages + "],\"temperature\":" + request.temperature()
                 + ",\"maxTokens\":" + request.maxTokens() + "}";

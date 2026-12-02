@@ -266,12 +266,27 @@ public class EnvironmentStatusDialog extends Dialog {
             MessageDialog.openWarning(getShell(), "Model Selection", "Model registry is unavailable.");
             return;
         }
+        // Provider-scoped selection: only the resolved provider's own models can be
+        // selected for it. A model of another provider would be persisted as a pairing
+        // that cannot work (for example an Ollama model while ENR is resolved).
+        String resolvedProviderId = coord != null && coord.getAiExecutionResolver() != null
+                ? coord.getAiExecutionResolver().resolve(null, null).providerId() : "";
         java.util.List<AiModelRegistryService.PublishedModel> models;
         try {
             models = registry.getModelsForRole(UserRole.ADMIN);
         } catch (Exception e) {
             MessageDialog.openError(getShell(), "Model Selection", "Could not list models: " + e.getMessage());
             return;
+        }
+        if (!resolvedProviderId.isBlank()) {
+            java.util.List<AiModelRegistryService.PublishedModel> providerModels = models.stream()
+                    .filter(m -> resolvedProviderId.equals(m.providerId()))
+                    .toList();
+            if (!providerModels.isEmpty()) {
+                // Only when the provider actually publishes models; otherwise the full
+                // list is kept so an uninitialized catalog does not hide the selection.
+                models = providerModels;
+            }
         }
         String current = coord != null && coord.getAiExecutionResolver() != null
                 ? coord.getAiExecutionResolver().resolve(null, null).modelId()

@@ -25,6 +25,10 @@
                     <useUIHarness>false</useUIHarness>
                     <useUIThread>false</useUIThread>
                     <appArgLine>-Dosgi.clean=true</appArgLine>
+                    <!-- Keep asynchronous log files out of the per-test temporary home
+                         directories: a background appender writing into a @TempDir racing
+                         JUnit's cleanup made the suite order-dependent. -->
+                    <argLine>-Dtryst.log.dir=${project.build.directory}/test-logs</argLine>
                 </configuration>
             </plugin>
         </plugins>

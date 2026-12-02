@@ -123,6 +123,8 @@ public class ApplicationLifecycleCoordinator implements TrystServerLifecycleServ
     private eu.kalafatic.tryst.domain.ai.AiExecutionResolver aiExecutionResolver;
     private eu.kalafatic.tryst.domain.ai.ExecutionConfigurationService
             executionConfigurationService;
+    private eu.kalafatic.tryst.domain.diagnostics.DiagnosticService diagnosticService;
+    private eu.kalafatic.tryst.domain.diagnostics.AiDiagnosticExplainer aiDiagnosticExplainer;
     private eu.kalafatic.tryst.domain.service.TaskLifecycleManager taskLifecycleManager;
     private eu.kalafatic.tryst.domain.service.TaskRecoveryService taskRecoveryService;
     private eu.kalafatic.tryst.domain.service.TaskQueue taskQueue;
@@ -426,6 +428,28 @@ public class ApplicationLifecycleCoordinator implements TrystServerLifecycleServ
         // harness/provider/endpoint/model through this single mechanism.
         this.aiExecutionResolver = new eu.kalafatic.tryst.domain.ai.AiExecutionResolver(
                 this.executionConfigurationService, this.aiProviderRegistry, this.aiModelRegistryService);
+
+        // Unified AI-assisted diagnostics & resolution framework: deterministic rules first,
+        // optional AI explanation second, resolution actions executed only after explicit
+        // approval. The same engine serves the AI connectivity test, model discovery,
+        // inference, the execution environment, task execution and recovery.
+        eu.kalafatic.tryst.domain.diagnostics.DiagnosticEngine diagnosticEngine =
+                new eu.kalafatic.tryst.domain.diagnostics.DiagnosticEngine(
+                        combinedDiagnosticRules());
+        eu.kalafatic.tryst.domain.repository.DiagnosticRepository diagnosticRepository =
+                this.databaseManager != null
+                        ? new eu.kalafatic.tryst.infrastructure.persistence.repository
+                                .SqliteDiagnosticRepository(this.databaseManager)
+                        : null;
+        java.util.List<eu.kalafatic.tryst.domain.diagnostics.ResolutionActionExecutor>
+                resolutionExecutors = java.util.List.of(
+                        new eu.kalafatic.tryst.domain.diagnostics.AiResolutionActionExecutor(
+                                this.aiProviderRegistry, this.aiExecutionResolver,
+                                this.aiModelRegistryService, this.executionConfigurationService));
+        this.diagnosticService = new eu.kalafatic.tryst.domain.diagnostics.DiagnosticService(
+                diagnosticEngine, diagnosticRepository, resolutionExecutors);
+        this.aiDiagnosticExplainer = new eu.kalafatic.tryst.domain.diagnostics.AiDiagnosticExplainer(
+                this.aiProviderRegistry, this.aiExecutionResolver);
         this.gitService = new GitService();
         Path mirrorsDir = configuration.defaultWorkspaceDirectory().resolve("mirrors");
         this.repositoryPoolManager = new eu.kalafatic.tryst.infrastructure.vcs.RepositoryPoolManager(mirrorsDir, this.gitService);
@@ -505,6 +529,7 @@ public class ApplicationLifecycleCoordinator implements TrystServerLifecycleServ
         this.taskOrchestrator.setModelRegistry(this.aiModelRegistryService);
         this.taskOrchestrator.setExecutionConfigurationService(this.executionConfigurationService);
         this.taskOrchestrator.setAiProviderRegistry(this.aiProviderRegistry);
+        this.taskOrchestrator.setAiExecutionResolver(this.aiExecutionResolver);
         this.taskOrchestrator.setEventBus(this.eventBus);
 
         // Studio Service
@@ -853,6 +878,10 @@ public class ApplicationLifecycleCoordinator implements TrystServerLifecycleServ
             registerService(eu.kalafatic.tryst.domain.ai.ExecutionConfigurationService.class,
                     this.executionConfigurationService);
             registerService(eu.kalafatic.tryst.domain.ai.AiExecutionResolver.class, this.aiExecutionResolver);
+            registerService(eu.kalafatic.tryst.domain.diagnostics.DiagnosticService.class,
+                    this.diagnosticService);
+            registerService(eu.kalafatic.tryst.domain.diagnostics.AiDiagnosticExplainer.class,
+                    this.aiDiagnosticExplainer);
             registerService(GitService.class, this.gitService);
             registerService(BuildAndTestService.class, this.buildAndTestService);
             registerService(eu.kalafatic.tryst.domain.build.BuildAndQualityService.class, this.buildAndTestService);
@@ -1265,6 +1294,24 @@ public class ApplicationLifecycleCoordinator implements TrystServerLifecycleServ
 
     public eu.kalafatic.tryst.domain.ai.AiExecutionResolver getAiExecutionResolver() {
         return aiExecutionResolver;
+    }
+
+    public eu.kalafatic.tryst.domain.diagnostics.DiagnosticService getDiagnosticService() {
+        return diagnosticService;
+    }
+
+    public eu.kalafatic.tryst.domain.diagnostics.AiDiagnosticExplainer getAiDiagnosticExplainer() {
+        return aiDiagnosticExplainer;
+    }
+
+    /** All deterministic diagnostic rules registered in this runtime. */
+    private static java.util.List<eu.kalafatic.tryst.domain.diagnostics.DiagnosticRule>
+            combinedDiagnosticRules() {
+        java.util.List<eu.kalafatic.tryst.domain.diagnostics.DiagnosticRule> rules =
+                new java.util.ArrayList<>(
+                        eu.kalafatic.tryst.domain.diagnostics.AiDiagnosticRules.all());
+        rules.addAll(eu.kalafatic.tryst.domain.diagnostics.GeneralDiagnosticRules.all());
+        return rules;
     }
 
     public eu.kalafatic.tryst.domain.github.GitHubService getGitHubService() {

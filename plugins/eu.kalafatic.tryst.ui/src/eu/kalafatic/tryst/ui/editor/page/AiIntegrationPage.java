@@ -61,10 +61,8 @@ public class AiIntegrationPage extends AbstractTrystEditorPage {
 
     public static final String ID = "eu.kalafatic.tryst.ui.editor.page.aiIntegration";
 
-    // preserved legacy section
-    private Label lblProvider;
+    // legacy inference-service section (Ollama endpoint + legacy service state only)
     private Label lblEndpoint;
-    private Combo cmbModel;
     private Label lblStatus;
     private Label lblRequests;
     private Button btnStartAi;
@@ -75,6 +73,7 @@ public class AiIntegrationPage extends AbstractTrystEditorPage {
     private Combo cmbProvider;
     private Combo cmbExecModel;
     private Combo cmbAgent;
+    private Label lblModelStatus;
     private Table harnessTable;
     private Table providerTable;
     private Table agentTable;
@@ -137,26 +136,22 @@ public class AiIntegrationPage extends AbstractTrystEditorPage {
         createSessionSection(parent);
         createRuntimeMonitorSection(parent);
 
+        // Legacy inference-service controls. The resolved harness/provider/model live in the
+        // unified Execution Environment section above; this group only exposes the legacy
+        // Ollama endpoint and the legacy service state, which are still consumed by the
+        // legacy AiInferenceService (Start/Stop AI Service, endpoint ping).
         Group infoGroup = new Group(parent, SWT.NONE);
-        infoGroup.setText("AI Provider & Reasoning Engine");
+        infoGroup.setText("Legacy Inference Service (Ollama endpoint)");
         infoGroup.setLayout(new GridLayout(2, false));
         infoGroup.setLayoutData(new GridData(SWT.FILL, SWT.TOP, true, false));
 
-        createRow(infoGroup, "Configured Provider:");
-        lblProvider = createValueLabel(infoGroup, "Ollama / Local LLM");
-
-        createRow(infoGroup, "Endpoint:");
+        createRow(infoGroup, "Legacy Ollama Endpoint:");
         lblEndpoint = createValueLabel(infoGroup, "-");
 
-        createRow(infoGroup, "Active Model:");
-        cmbModel = new Combo(infoGroup, SWT.DROP_DOWN | SWT.READ_ONLY | SWT.BORDER);
-        cmbModel.setLayoutData(new GridData(SWT.FILL, SWT.CENTER, true, false));
-        cmbModel.addListener(SWT.Selection, e -> onModelSelected());
-
-        createRow(infoGroup, "Endpoint Status:");
+        createRow(infoGroup, "Legacy Endpoint Status:");
         lblStatus = createValueLabel(infoGroup, "Checking...");
 
-        createRow(infoGroup, "Inference Requests Processed:");
+        createRow(infoGroup, "Legacy Inference Requests Processed:");
         lblRequests = createValueLabel(infoGroup, "0");
 
         refresh();
@@ -192,6 +187,12 @@ public class AiIntegrationPage extends AbstractTrystEditorPage {
         applyButton.setText("Apply Global Defaults");
         applyButton.setLayoutData(new GridData(SWT.FILL, SWT.CENTER, true, false, 4, 1));
         applyButton.addListener(SWT.Selection, e -> onApplyGlobalDefaults());
+
+        // Provider-scoped readiness of the resolved model, as evaluated by the
+        // authoritative ExecutionEnvironmentMonitor (READY / PROVIDER_UNAVAILABLE /
+        // MODEL_NOT_AVAILABLE / MODEL_NOT_LOADED / CATALOG_NOT_DISCOVERED).
+        lblModelStatus = createValueLabel(group, "Model readiness: unknown");
+        lblModelStatus.setLayoutData(new GridData(SWT.FILL, SWT.CENTER, true, false, 4, 1));
     }
 
     private void onApplyGlobalDefaults() {
@@ -206,38 +207,49 @@ public class AiIntegrationPage extends AbstractTrystEditorPage {
         String model = cmbExecModel != null && !cmbExecModel.isDisposed()
                 && cmbExecModel.getSelectionIndex() > 0
                         ? cmbExecModel.getText().trim()
-                        : (cmbModel.getText() == null ? "" : cmbModel.getText().trim());
+                        : "";
         ExecutionConfiguration existing = service.getGlobal()
                 .orElseGet(() -> ExecutionConfiguration.empty(ExecutionConfiguration.SOURCE_GLOBAL));
-        String previousProviderId = existing.providerId() == null ? "" : existing.providerId();
-        service.saveGlobal(new ExecutionConfiguration(harnessId, providerId, model, agentId,
+
+        // Provider-scoped selection contract: a model identifier is only persistable for
+        // the provider that actually discovered it. This holds on every apply (not only
+        // when the provider changes), so a model left over from a previously selected
+        // provider can never be saved as a valid pairing and later fail at inference.
+        boolean modelAvailable = !model.isBlank() && !providerId.isBlank()
+                && isSelectableForProvider(providerId, model);
+        boolean modelRejected = !model.isBlank() && !providerId.isBlank() && !modelAvailable;
+        String persistedModel = modelRejected ? "" : model;
+
+        service.saveGlobal(new ExecutionConfiguration(harnessId, providerId, persistedModel, agentId,
                 existing.executionParameters(), existing.toolPermissions(),
                 existing.resourceLimits(), existing.harnessSettings(),
                 ExecutionConfiguration.SOURCE_GLOBAL));
-        syncConfigurationMirrors(providerId, model);
-        showInfo("Execution Configuration", "Global execution environment defaults saved.");
+        syncConfigurationMirrors(providerId, persistedModel);
 
-        // Provider-switch contract: the model combo is repopulated from the cached
-        // model list for the newly selected provider. No discovery is started here; an
-        // incompatible model from the previous provider is cleared and must be chosen
-        // explicitly.
-        if (!providerId.isBlank() && !providerId.equals(previousProviderId)) {
-            AiExecutionResolver resolver = TrystUiServices.getAiExecutionResolver();
-            boolean known = resolver != null
-                    && resolver.isModelKnownForProvider(providerId, model);
-            if (!model.isBlank() && !known) {
-                ExecutionConfiguration current = service.getGlobal()
-                        .orElseGet(() -> ExecutionConfiguration.empty(ExecutionConfiguration.SOURCE_GLOBAL));
-                service.saveGlobal(new ExecutionConfiguration(current.harnessId(), providerId,
-                        "", current.agentProfileId(), current.executionParameters(),
-                        current.toolPermissions(), current.resourceLimits(),
-                        current.harnessSettings(), ExecutionConfiguration.SOURCE_GLOBAL));
-                showWarning("Execution Configuration",
-                        "The selected model '" + model + "' is not available from provider '"
-                                + providerId + "'.\nThe model selection was cleared — choose a model explicitly.");
-            }
+        if (modelRejected) {
+            showWarning("Execution Configuration",
+                    "The selected model '" + model + "' is not available from provider '"
+                            + providerId + "'.\nThe model selection was cleared — choose a model explicitly.");
+        } else {
+            showInfo("Execution Configuration", "Global execution environment defaults saved.");
         }
         refresh();
+    }
+
+    /**
+     * Whether the identifier is selectable for exactly this provider. When the
+     * provider's own catalog has not been discovered yet the pairing cannot be judged
+     * and the explicit selection is kept.
+     */
+    private boolean isSelectableForProvider(String providerId, String modelId) {
+        if (providerId == null || providerId.isBlank() || modelId == null || modelId.isBlank()) {
+            return true;
+        }
+        AiExecutionResolver resolver = TrystUiServices.getAiExecutionResolver();
+        if (resolver == null || !resolver.hasDiscoveredCatalog(providerId)) {
+            return true;
+        }
+        return resolver.isModelAvailableForProvider(providerId, modelId);
     }
 
     /**
@@ -624,13 +636,16 @@ public class AiIntegrationPage extends AbstractTrystEditorPage {
         }
         registry.findAdapter(model.providerId()).ifPresentOrElse(adapter -> {
             adapter.loadModel(model.modelIdentifier()).whenComplete((ok, t) -> {
+                if (Boolean.TRUE.equals(ok)) {
+                    refreshCatalogAfterLifecycleChange(registry, model.providerId());
+                }
                 Display.getDefault().asyncExec(() -> {
                     if (Boolean.TRUE.equals(ok)) {
                         showInfo("LLM Load", "Model '" + model.modelIdentifier()
                                 + "' loaded into inference memory.");
                     } else {
                         showWarning("LLM Load", "Provider does not support preloading or the request failed"
-                                + (t == null ? "" : ": " + t.getMessage()) + ".");
+                                + (t == null || t.getMessage() == null ? "" : ":\n" + t.getMessage()) + ".");
                     }
                     refresh();
                 });
@@ -647,19 +662,35 @@ public class AiIntegrationPage extends AbstractTrystEditorPage {
         }
         registry.findAdapter(model.providerId()).ifPresentOrElse(adapter -> {
             adapter.unloadModel(model.modelIdentifier()).whenComplete((ok, t) -> {
+                if (Boolean.TRUE.equals(ok)) {
+                    refreshCatalogAfterLifecycleChange(registry, model.providerId());
+                }
                 Display.getDefault().asyncExec(() -> {
                     if (Boolean.TRUE.equals(ok)) {
                         showInfo("LLM Unload", "Model '" + model.modelIdentifier()
                                 + "' released from inference memory.");
                     } else {
                         showWarning("LLM Unload", "Provider does not support unloading or the request failed"
-                                + (t == null ? "" : ": " + t.getMessage()) + ".");
+                                + (t == null || t.getMessage() == null ? "" : ":\n" + t.getMessage()) + ".");
                     }
                     refresh();
                 });
             });
         }, () -> showWarning("LLM Unload", "No adapter registered for provider '"
                 + model.providerId() + "'."));
+    }
+
+    /**
+     * Re-discovers the provider's model set after a load/unload so the AI Environment
+     * model list and the readiness evaluation observe the provider's new state.
+     */
+    private void refreshCatalogAfterLifecycleChange(AiProviderRegistry registry, String providerId) {
+        try {
+            registry.discoverModels(providerId).get(30, java.util.concurrent.TimeUnit.SECONDS);
+        } catch (Exception e) {
+            TrystLog.warn(AiIntegrationPage.class,
+                    "Model catalog refresh after load/unload failed: " + e.getMessage());
+        }
     }
 
     private void onModelRemoveCatalog() {
@@ -988,8 +1019,10 @@ public class AiIntegrationPage extends AbstractTrystEditorPage {
     private void onConfigureEndpoint() {
         ApplicationConfiguration cfg = TrystUiServices.getConfiguration();
         String currentEndpoint = cfg != null ? cfg.ollamaEndpoint() : "http://localhost:11434";
-        InputDialog dialog = new InputDialog(resolveShell(), "Configure AI Endpoint",
-                "Ollama REST Endpoint URL:", currentEndpoint, null);
+        InputDialog dialog = new InputDialog(resolveShell(), "Configure Legacy Ollama Endpoint",
+                "Legacy Ollama REST endpoint URL (used by the legacy inference service; the "
+                        + "resolved provider endpoint is managed in the AI Providers table):",
+                currentEndpoint, null);
         if (dialog.open() == Window.OK && dialog.getValue() != null
                 && !dialog.getValue().isBlank()) {
             ConfigurationService cfgSvc = TrystUiServices.getConfigurationService();
@@ -1001,70 +1034,34 @@ public class AiIntegrationPage extends AbstractTrystEditorPage {
     }
 
     private void copyModelInfo() {
-        Clipboard cb = new Clipboard(getControl().getDisplay());
-        try {
-            String text = "AI Provider: " + lblProvider.getText() + "\nEndpoint: "
-                    + lblEndpoint.getText() + "\nModel: " + cmbModel.getText()
-                    + "\nStatus: " + lblStatus.getText();
-            cb.setContents(new Object[]{text}, new Transfer[]{TextTransfer.getInstance()});
-        } finally {
-            cb.dispose();
-        }
-    }
-
-    private void onModelSelected() {
-        int idx = cmbModel.getSelectionIndex();
-        if (idx < 0) {
-            return;
-        }
-        String selected = cmbModel.getItem(idx);
-        // Single source of truth: persist the exact selected model identifier into the
-        // unified execution configuration and keep every mirror (model catalog default,
-        // provider default model, legacy configuration property, monitoring service)
-        // in sync — never an independent default.
+        // Reports the authoritative resolved environment (same source as the connectivity
+        // test and the execution environment monitor) plus the legacy endpoint state.
         AiExecutionResolver resolver = TrystUiServices.getAiExecutionResolver();
         AiExecutionResolver.ResolvedExecution resolved = resolver != null
                 ? resolver.resolve(null, null) : null;
-        String providerId = resolved != null ? resolved.providerId() : "";
-        String harnessId = resolved != null ? resolved.harnessId() : "";
-        String agentId = resolved != null ? resolved.agentProfileId() : "";
-
-        ExecutionConfigurationService execService = TrystUiServices.getExecutionConfigurationService();
-        if (execService != null) {
-            ExecutionConfiguration existing = execService.getGlobal()
-                    .orElseGet(() -> ExecutionConfiguration.empty(ExecutionConfiguration.SOURCE_GLOBAL));
-            execService.saveGlobal(new ExecutionConfiguration(
-                    harnessId, providerId, selected, agentId,
-                    existing.executionParameters(), existing.toolPermissions(),
-                    existing.resourceLimits(), existing.harnessSettings(),
-                    ExecutionConfiguration.SOURCE_GLOBAL));
-        }
-
-        AiProviderRegistry providerRegistry = TrystUiServices.getAiProviderRegistry();
-        if (providerRegistry != null && !providerId.isBlank()) {
-            try {
-                providerRegistry.updateDefaultModel(providerId, selected);
-            } catch (Exception ignored) {}
-        }
-        AiModelRegistryService reg = TrystUiServices.getAiModelRegistryService();
-        if (reg != null) {
-            reg.setDefaultModel(selected);
-        }
-        AiMonitoringService mon = TrystUiServices.getAiMonitoringService();
-        if (mon != null) {
-            mon.setActiveModel(selected);
-        }
-        // Legacy mirror: keeps the persisted legacy configuration property aligned for
-        // consumers that predate the unified configuration dimension.
-        ConfigurationService cfgSvc = TrystUiServices.getConfigurationService();
-        ApplicationConfiguration cfg = TrystUiServices.getConfiguration();
-        if (cfgSvc != null && cfg != null) {
-            try {
-                cfgSvc.updateConfiguration(cfg.withDefaultModel(selected));
-            } catch (Exception e) {
-                TrystLog.warn(AiIntegrationPage.class,
-                        "Could not update legacy configuration mirror: " + e.getMessage());
+        Clipboard cb = new Clipboard(getControl().getDisplay());
+        try {
+            StringBuilder text = new StringBuilder();
+            text.append("Provider: ").append(resolved != null ? resolved.providerId() : "(none)");
+            if (resolved != null && !resolved.providerType().isBlank()) {
+                text.append(" (").append(resolved.providerType()).append(")");
             }
+            text.append("\nEndpoint: ").append(resolved != null && !resolved.endpoint().isBlank()
+                    ? resolved.endpoint() : "(none)");
+            text.append("\nModel: ").append(resolved != null ? resolved.modelId() : "(none)");
+            text.append("\nModel available from provider: ")
+                    .append(resolved != null && resolved.modelAvailable() ? "yes" : "no");
+            text.append("\nHarness: ").append(resolved != null ? resolved.harnessId() : "(none)");
+            text.append("\nAgent profile: ").append(resolved != null
+                    ? resolved.agentProfileId() : "(none)");
+            text.append("\nModel readiness: ").append(lblModelStatus != null
+                    && !lblModelStatus.isDisposed() ? lblModelStatus.getText() : "(unknown)");
+            text.append("\nLegacy Ollama endpoint: ").append(lblEndpoint.getText());
+            text.append("\nLegacy endpoint status: ").append(lblStatus.getText());
+            cb.setContents(new Object[]{text.toString()},
+                    new Transfer[]{TextTransfer.getInstance()});
+        } finally {
+            cb.dispose();
         }
     }
 
@@ -1090,51 +1087,102 @@ public class AiIntegrationPage extends AbstractTrystEditorPage {
             return;
         }
 
-        String prompt = "Respond with exactly: TRYST_AI_OK";
+        // Provider-scoped model validation: the selected identifier must be one of the
+        // resolved provider's own available models. Sending another provider's model
+        // identifier (for example an Ollama model while ENR is selected) can only fail
+        // with an opaque provider error, so the actual configuration defect is diagnosed.
+        if (!isResolvedModelAvailable(resolved)) {
+            lblStatus.setText("MODEL NOT AVAILABLE FROM PROVIDER");
+            logInferenceDiagnostics(resolved, "connectivity_test", 0, 0, "FAILED",
+                    "model not available from provider " + resolved.providerId());
+            openConnectivityDiagnostic(resolved,
+                    "The selected model is not available from the resolved provider.", "");
+            return;
+        }
+
         lblStatus.setText("Testing inference (" + resolved.providerId() + " / "
                 + resolved.modelId() + ")...");
         long startedAt = System.currentTimeMillis();
+        runInferenceTest(resolved).whenComplete((outcome, error) -> {
+            if (error != null) {
+                onConnectivityFailure(resolved, startedAt, unwrap(error));
+            } else if (outcome != null && outcome.success()) {
+                onConnectivitySuccess(resolved, startedAt, outcome.content(), outcome.durationMs());
+            } else {
+                onConnectivityFailure(resolved, startedAt, new java.io.IOException(
+                        outcome == null ? "Inference failed" : outcome.message()));
+            }
+        });
+    }
 
-        // Prefer the selected provider's own adapter so the test goes through the real
-        // provider endpoint; fall back to the legacy inference service only when the
-        // provider registry is unavailable.
+    /** Result of one inference attempt: used by the test and by resolution verification. */
+    private record InferenceOutcome(boolean success, String content, String message,
+                                    long durationMs) {
+        static InferenceOutcome ok(String content, long durationMs) {
+            return new InferenceOutcome(true, content == null ? "" : content, "", durationMs);
+        }
+
+        static InferenceOutcome failed(String message, long durationMs) {
+            return new InferenceOutcome(false, "", message == null ? "Inference failed" : message,
+                    durationMs);
+        }
+    }
+
+    /**
+     * Performs one inference request against exactly the resolved configuration. Prefers the
+     * provider's own adapter (real endpoint/protocol); falls back to the legacy inference
+     * service only when the provider registry has no adapter.
+     */
+    private java.util.concurrent.CompletableFuture<InferenceOutcome> runInferenceTest(
+            AiExecutionResolver.ResolvedExecution resolved) {
+        final String prompt = "Respond with exactly: TRYST_AI_OK";
+        final long startedAt = System.currentTimeMillis();
         AiProviderRegistry providerRegistry = TrystUiServices.getAiProviderRegistry();
         java.util.Optional<AIProvider> providerAdapter = providerRegistry != null
                 ? providerRegistry.findAdapter(resolved.providerId())
                 : java.util.Optional.empty();
-        AiInferenceService legacyInference = TrystUiServices.getAiInferenceService();
-
         if (providerAdapter.isPresent()) {
-            AIProvider.InferenceRequest req = new AIProvider.InferenceRequest(
+            AIProvider.InferenceRequest request = new AIProvider.InferenceRequest(
                     resolved.modelId(),
                     List.of(
                             new AIProvider.ChatMessage("system", "You are a connectivity test helper."),
                             new AIProvider.ChatMessage("user", prompt)));
-            providerAdapter.get().generateResponse(req).thenAccept(resp -> {
-                onConnectivitySuccess(resolved, startedAt, resp.content(),
-                        System.currentTimeMillis() - startedAt);
-            }).exceptionally(t -> {
-                onConnectivityFailure(resolved, startedAt, unwrap(t));
-                return null;
+            return providerAdapter.get().generateResponse(request).handle((response, error) -> {
+                long duration = System.currentTimeMillis() - startedAt;
+                if (error != null) {
+                    return InferenceOutcome.failed(messageOf(unwrap(error)), duration);
+                }
+                return InferenceOutcome.ok(response == null ? "" : response.content(), duration);
             });
-        } else if (legacyInference != null) {
-            AiInferenceService.InferenceRequest req = new AiInferenceService.InferenceRequest(
+        }
+        AiInferenceService legacyInference = TrystUiServices.getAiInferenceService();
+        if (legacyInference != null) {
+            AiInferenceService.InferenceRequest request = new AiInferenceService.InferenceRequest(
                     resolved.modelId(),
                     List.of(
                             AiInferenceService.ChatMessage.system("You are a connectivity test helper."),
                             AiInferenceService.ChatMessage.user(prompt)));
-            legacyInference.generateResponse(req).thenAccept(resp -> {
-                onConnectivitySuccess(resolved, startedAt, resp.content(),
-                        resp.durationMs() > 0 ? resp.durationMs() : System.currentTimeMillis() - startedAt);
-            }).exceptionally(t -> {
-                onConnectivityFailure(resolved, startedAt, unwrap(t));
-                return null;
+            return legacyInference.generateResponse(request).handle((response, error) -> {
+                long duration = System.currentTimeMillis() - startedAt;
+                if (error != null) {
+                    return InferenceOutcome.failed(messageOf(unwrap(error)), duration);
+                }
+                long reported = response != null && response.durationMs() > 0
+                        ? response.durationMs() : duration;
+                return InferenceOutcome.ok(response == null ? "" : response.content(), reported);
             });
-        } else {
-            lblStatus.setText("NO INFERENCE SERVICE");
-            showWarning("AI Connectivity Test",
-                    "No inference service is available for provider '" + resolved.providerId() + "'.");
         }
+        return java.util.concurrent.CompletableFuture.completedFuture(InferenceOutcome.failed(
+                "No inference service is available for provider '" + resolved.providerId() + "'.",
+                0));
+    }
+
+    private static String messageOf(Throwable error) {
+        if (error == null) {
+            return "Inference failed";
+        }
+        return error.getMessage() != null && !error.getMessage().isBlank()
+                ? error.getMessage() : error.getClass().getSimpleName();
     }
 
     private static Throwable unwrap(Throwable t) {
@@ -1185,10 +1233,185 @@ public class AiIntegrationPage extends AbstractTrystEditorPage {
                     ? error.getMessage() : "Inference failed";
             logInferenceDiagnostics(resolved, "connectivity_test", 0,
                     System.currentTimeMillis() - startedAt, "FAILED", message);
-            MessageDialog.openError(resolveShell(), "AI Connectivity Test",
-                    "Inference test failed:\n" + message + "\n\n"
-                            + connectivityDetails(resolved));
+            openConnectivityDiagnostic(resolved, message,
+                    message + "\n\n" + connectivityDetails(resolved));
         });
+    }
+
+    /**
+     * Opens the unified diagnostic experience for a failed connectivity test: gathers the
+     * live facts (reachability, catalog, availability, loading state, cross-provider
+     * matches), runs the deterministic diagnostic engine, persists the occurrence and
+     * presents the resolution dialog with automatic post-action verification.
+     */
+    private void openConnectivityDiagnostic(AiExecutionResolver.ResolvedExecution resolved,
+                                            String errorMessage, String technicalDetails) {
+        eu.kalafatic.tryst.domain.diagnostics.DiagnosticService service =
+                TrystUiServices.getDiagnosticService();
+        if (service == null) {
+            // Fallback: keep the previous behaviour when the diagnostic framework is not wired.
+            showWarning("AI Connectivity Test",
+                    "Inference test failed:\n" + errorMessage
+                            + (technicalDetails.isBlank() ? "" : "\n\n" + connectivityDetails(resolved)));
+            return;
+        }
+        java.util.concurrent.CompletableFuture
+                .supplyAsync(() -> buildDiagnosticRequest(resolved, errorMessage, technicalDetails))
+                .whenComplete((request, error) -> Display.getDefault().asyncExec(() -> {
+                    if (request == null) {
+                        showWarning("AI Connectivity Test", "Inference test failed:\n" + errorMessage);
+                        return;
+                    }
+                    eu.kalafatic.tryst.domain.diagnostics.Diagnostic diagnostic =
+                            service.diagnoseAndRecord(request, null);
+                    eu.kalafatic.tryst.domain.diagnostics.AiDiagnosticExplainer explainer =
+                            TrystUiServices.getAiDiagnosticExplainer();
+                    eu.kalafatic.tryst.ui.diagnostics.AiDiagnosticDialog dialog =
+                            new eu.kalafatic.tryst.ui.diagnostics.AiDiagnosticDialog(
+                                    resolveShell(), diagnostic, service, explainer,
+                                    eu.kalafatic.tryst.domain.diagnostics.ResolutionContext.of(
+                                            "ai_connectivity_test"),
+                                    () -> verifyResolvedConfiguration());
+                    dialog.open();
+                    refresh();
+                }));
+    }
+
+    /**
+     * Builds the diagnostic request from observable facts only. It never concludes a cause:
+     * the deterministic rules decide that and record their confidence.
+     */
+    private eu.kalafatic.tryst.domain.diagnostics.DiagnosticRequest buildDiagnosticRequest(
+            AiExecutionResolver.ResolvedExecution resolved, String errorMessage,
+            String technicalDetails) {
+        AiProviderRegistry providerRegistry = TrystUiServices.getAiProviderRegistry();
+        AiExecutionResolver resolver = TrystUiServices.getAiExecutionResolver();
+        AiModelRegistryService catalog = TrystUiServices.getAiModelRegistryService();
+        String providerId = resolved.providerId();
+        boolean providerReachable = false;
+        boolean supportsLoading = false;
+        AIProvider.ModelLoadingState loadingState = AIProvider.ModelLoadingState.UNKNOWN;
+        StringBuilder technical = new StringBuilder(technicalDetails == null ? "" : technicalDetails);
+        java.util.Optional<AIProvider> adapter = providerRegistry != null
+                ? providerRegistry.findAdapter(providerId) : java.util.Optional.empty();
+        if (adapter.isPresent()) {
+            try {
+                Boolean connected = adapter.get().checkConnection()
+                        .get(10, java.util.concurrent.TimeUnit.SECONDS);
+                providerReachable = Boolean.TRUE.equals(connected);
+            } catch (Exception e) {
+                technical.append("\nReachability probe: ").append(messageOf(e));
+            }
+            supportsLoading = adapter.get().supportsExplicitModelLoading();
+            if (supportsLoading && resolved.hasModel()) {
+                try {
+                    loadingState = adapter.get().modelLoadingState(resolved.modelId())
+                            .get(10, java.util.concurrent.TimeUnit.SECONDS);
+                } catch (Exception e) {
+                    technical.append("\nLoading state probe: ").append(messageOf(e));
+                }
+            }
+        }
+        boolean catalogDiscovered = resolver != null && resolver.hasDiscoveredCatalog(providerId);
+        boolean modelAvailable = resolver != null
+                && resolver.isModelAvailableForProvider(providerId, resolved.modelId());
+        final AIProvider.ModelLoadingState effectiveLoadingState = loadingState;
+        List<eu.kalafatic.tryst.domain.diagnostics.DiagnosticRequest.AvailableModel> available =
+                resolver == null ? List.of()
+                        : resolver.availableModelsForProvider(providerId).stream()
+                                .map(id -> new eu.kalafatic.tryst.domain.diagnostics
+                                        .DiagnosticRequest.AvailableModel(
+                                                id, id.equals(resolved.modelId())
+                                                        && effectiveLoadingState
+                                                                == AIProvider.ModelLoadingState.LOADED))
+                                .toList();
+        List<eu.kalafatic.tryst.domain.diagnostics.DiagnosticRequest.ProviderModelMatch> matches =
+                new java.util.ArrayList<>();
+        if (!modelAvailable && catalog != null && resolved.hasModel()) {
+            for (AiModelRegistryService.PublishedModel model : catalog.getAllModels()) {
+                if (model.available() && resolved.modelId().equals(model.modelIdentifier())
+                        && !providerId.equals(model.providerId())) {
+                    String type = providerRegistry != null
+                            ? providerRegistry.findProvider(model.providerId())
+                                    .map(eu.kalafatic.tryst.domain.ai.AiProviderDescriptor::type)
+                                    .orElse("")
+                            : "";
+                    matches.add(new eu.kalafatic.tryst.domain.diagnostics.DiagnosticRequest
+                            .ProviderModelMatch(model.providerId(), type, model.modelIdentifier()));
+                }
+            }
+        }
+        eu.kalafatic.tryst.domain.diagnostics.DiagnosticCategory category = modelAvailable
+                ? eu.kalafatic.tryst.domain.diagnostics.DiagnosticCategory.AI_INFERENCE
+                : eu.kalafatic.tryst.domain.diagnostics.DiagnosticCategory.AI_MODEL;
+        return eu.kalafatic.tryst.domain.diagnostics.DiagnosticRequest
+                .builder("ai_connectivity_test", category)
+                .component("AI Connectivity Test")
+                .resolved(resolved)
+                .error(errorMessage)
+                .technicalDetails(technical.toString())
+                .reachability(providerReachable, catalogDiscovered, modelAvailable)
+                .loading(loadingState, supportsLoading)
+                .availableModels(available)
+                .otherProviderMatches(matches)
+                .attribute("harnessId", resolved.harnessId())
+                .build();
+    }
+
+    /**
+     * Post-resolution verification: re-resolves the (possibly changed) configuration and
+     * re-runs the real inference test. Only a successful inference proves the resolution.
+     */
+    private eu.kalafatic.tryst.ui.diagnostics.AiDiagnosticDialog.VerificationOutcome
+            verifyResolvedConfiguration() {
+        AiExecutionResolver resolver = TrystUiServices.getAiExecutionResolver();
+        AiExecutionResolver.ResolvedExecution resolved = resolver != null
+                ? resolver.resolve(null, null) : null;
+        if (resolved == null || !resolved.hasModel()) {
+            return eu.kalafatic.tryst.ui.diagnostics.AiDiagnosticDialog.VerificationOutcome
+                    .failure("No AI model is configured after the resolution.", "");
+        }
+        if (!isResolvedModelAvailable(resolved)) {
+            return eu.kalafatic.tryst.ui.diagnostics.AiDiagnosticDialog.VerificationOutcome
+                    .failure("The selected model \"" + resolved.modelId()
+                            + "\" is still not available from provider \""
+                            + resolved.providerId() + "\".", connectivityDetails(resolved));
+        }
+        try {
+            InferenceOutcome outcome = runInferenceTest(resolved)
+                    .get(150, java.util.concurrent.TimeUnit.SECONDS);
+            if (outcome.success()) {
+                logInferenceDiagnostics(resolved, "connectivity_verification", 200,
+                        outcome.durationMs(), "OK", null);
+                return eu.kalafatic.tryst.ui.diagnostics.AiDiagnosticDialog.VerificationOutcome
+                        .success("Inference succeeded with provider \"" + resolved.providerId()
+                                + "\" and model \"" + resolved.modelId() + "\".");
+            }
+            return eu.kalafatic.tryst.ui.diagnostics.AiDiagnosticDialog.VerificationOutcome
+                    .failure("Inference still fails: " + outcome.message(),
+                            connectivityDetails(resolved));
+        } catch (Exception e) {
+            return eu.kalafatic.tryst.ui.diagnostics.AiDiagnosticDialog.VerificationOutcome
+                    .failure("Verification did not complete: " + messageOf(e), "");
+        }
+    }
+
+    /**
+     * Whether the resolved model is one of the resolved provider's own currently
+     * available models. When the provider's catalog has not been discovered yet the
+     * selection cannot be judged, so it is treated as testable (never as invalid).
+     */
+    private boolean isResolvedModelAvailable(AiExecutionResolver.ResolvedExecution resolved) {
+        if (resolved == null || resolved.modelId().isBlank()) {
+            return true;
+        }
+        AiExecutionResolver resolver = TrystUiServices.getAiExecutionResolver();
+        if (resolver == null || !resolver.hasDiscoveredCatalog(resolved.providerId())) {
+            // The provider's model catalog has not been discovered yet: the selection
+            // cannot be judged here and is tested exactly as configured.
+            return true;
+        }
+        return resolver.isModelAvailableForProvider(resolved.providerId(), resolved.modelId());
     }
 
     private String connectivityDetails(AiExecutionResolver.ResolvedExecution resolved) {
@@ -1197,7 +1420,8 @@ public class AiIntegrationPage extends AbstractTrystEditorPage {
                 + (resolved.providerType().isBlank() ? "" : " (" + resolved.providerType() + ")")
                 + "\nEndpoint: " + (resolved.endpoint().isBlank() ? "(unknown)" : resolved.endpoint())
                 + "\nModel: " + resolved.modelId()
-                + "\nModel in catalog: " + (resolved.modelAvailable() ? "available" : "NOT INSTALLED")
+                + "\nModel in catalog: " + (isResolvedModelAvailable(resolved)
+                        ? "available" : "NOT AVAILABLE FROM PROVIDER")
                 + "\nResolution source: " + resolved.source();
     }
 
@@ -1378,7 +1602,7 @@ public class AiIntegrationPage extends AbstractTrystEditorPage {
     @Override
     public void refresh() {
         super.refresh();
-        if (lblProvider == null || lblProvider.isDisposed()) {
+        if (lblStatus == null || lblStatus.isDisposed()) {
             return;
         }
         ensureModelCacheInitialized();
@@ -1406,11 +1630,46 @@ public class AiIntegrationPage extends AbstractTrystEditorPage {
         refreshProviders();
         refreshModels();
         refreshAgents();
-        refreshModelCombo();
         refreshSessions();
         refreshEnvironmentCombos();
+        refreshModelReadiness();
         refreshMonitorTable();
         checkAiConnection();
+    }
+
+    /**
+     * Shows the provider-scoped readiness of the resolved model. The state comes from the
+     * authoritative {@code ExecutionEnvironmentMonitor} snapshot; when the monitor has not
+     * assessed the environment yet, it is computed from the resolver and the catalog.
+     */
+    private void refreshModelReadiness() {
+        if (lblModelStatus == null || lblModelStatus.isDisposed()) {
+            return;
+        }
+        var monitor = TrystUiServices.getExecutionEnvironmentMonitor();
+        var snapshot = monitor != null ? monitor.getSnapshot() : null;
+        var ai = snapshot != null ? snapshot.aiEnvironment() : null;
+        if (ai != null) {
+            lblModelStatus.setText("Model readiness: " + ai.readiness().name()
+                    + " — provider " + (ai.providerId().isBlank() ? "(none)" : ai.providerId())
+                    + ", model " + (ai.modelId().isBlank() ? "(none)" : ai.modelId())
+                    + (ai.readiness() == eu.kalafatic.tryst.domain.env.ExecutionEnvironmentMonitor
+                            .ModelReadiness.READY ? "" : " (execution blocked)"));
+            return;
+        }
+        AiExecutionResolver resolver = TrystUiServices.getAiExecutionResolver();
+        AiExecutionResolver.ResolvedExecution resolved = resolver != null
+                ? resolver.resolve(null, null) : null;
+        if (resolved == null || !resolved.hasModel()) {
+            lblModelStatus.setText("Model readiness: MODEL_NOT_AVAILABLE — no model selected");
+            return;
+        }
+        boolean available = resolver.isModelAvailableForProvider(
+                resolved.providerId(), resolved.modelId());
+        lblModelStatus.setText("Model readiness: "
+                + (available ? "READY" : "MODEL_NOT_AVAILABLE")
+                + " — provider " + resolved.providerId()
+                + ", model " + resolved.modelId());
     }
 
     private void refreshHarnesses() {
@@ -1559,57 +1818,6 @@ public class AiIntegrationPage extends AbstractTrystEditorPage {
         }
     }
 
-    private void refreshModelCombo() {
-        if (cmbModel == null || cmbModel.isDisposed()) {
-            return;
-        }
-        AiModelRegistryService catalog = TrystUiServices.getAiModelRegistryService();
-        String current = cmbModel.getText();
-        cmbModel.removeAll();
-        if (catalog != null) {
-            for (AiModelRegistryService.PublishedModel model : catalog.getAllModels()) {
-                if (model.available() && model.published()) {
-                    cmbModel.add(model.modelIdentifier());
-                }
-            }
-        }
-        // The authoritative selected model comes from the resolved execution
-        // configuration — never a fabricated default.
-        AiExecutionResolver resolver = TrystUiServices.getAiExecutionResolver();
-        AiExecutionResolver.ResolvedExecution resolved = resolver != null
-                ? resolver.resolve(null, null) : null;
-        String resolvedModel = resolved != null ? resolved.modelId() : "";
-        if (!current.isBlank() && (resolved == null || !resolved.hasModel())) {
-            // Keep a transient user selection visible (not persisted).
-            resolvedModel = current;
-        }
-        if (resolvedModel.isBlank()) {
-            if (!lblStatus.isDisposed()) {
-                lblStatus.setText("NOT CONFIGURED");
-            }
-            return;
-        }
-        int index = -1;
-        for (int i = 0; i < cmbModel.getItemCount(); i++) {
-            if (cmbModel.getItem(i).equals(resolvedModel)) {
-                index = i;
-                break;
-            }
-        }
-        if (index >= 0) {
-            cmbModel.select(index);
-        } else {
-            // The selected model is not present in the provider's discovered catalog:
-            // keep the exact identifier visible and mark it explicitly unavailable —
-            // never silently substitute another model.
-            cmbModel.add(resolvedModel);
-            cmbModel.select(cmbModel.getItemCount() - 1);
-            if (!lblStatus.isDisposed()) {
-                lblStatus.setText("SELECTED MODEL NOT INSTALLED: " + resolvedModel);
-            }
-        }
-    }
-
     private void refreshEnvironmentCombos() {
         ExecutionConfigurationService service = TrystUiServices.getExecutionConfigurationService();
         ExecutionConfiguration global = service == null ? null : service.getGlobal().orElse(null);
@@ -1634,24 +1842,21 @@ public class AiIntegrationPage extends AbstractTrystEditorPage {
         String current = cmbExecModel.getText();
         cmbExecModel.removeAll();
         cmbExecModel.add("(none — model default)");
-        List<String> modelIds = new ArrayList<>();
-        // The model combo is populated exclusively from the cached model list of the
-        // selected provider — never from a fresh discovery, and never from another
+        // The model combo is populated exclusively from the provider-scoped model list of
+        // the selected provider — never from a fresh discovery, and never from another
         // provider's models.
-        AiModelRegistryService catalog = TrystUiServices.getAiModelRegistryService();
-        List<AiModelRegistryService.PublishedModel> providerModels = catalog == null
-                ? List.of()
-                : catalog.getModelsForProvider(providerId);
-        for (AiModelRegistryService.PublishedModel model : providerModels) {
-            if (model.available() && model.published()
-                    && !modelIds.contains(model.modelIdentifier())) {
-                modelIds.add(model.modelIdentifier());
-            }
-        }
+        List<String> modelIds = selectableModelsForProvider(providerId);
+        // Honour the provider's own identifier namespace: ENR serves an Ollama model as
+        // "ollama:<model>", so a configuration that stores the bare name selects the
+        // canonical catalog entry instead of appearing as an unknown model.
+        AiExecutionResolver resolver = TrystUiServices.getAiExecutionResolver();
+        String effectiveSelected = resolver == null || selectedModelId == null
+                ? selectedModelId
+                : resolver.resolveModelIdForProvider(providerId, selectedModelId);
         int select = 0;
         for (int i = 0; i < modelIds.size(); i++) {
             cmbExecModel.add(modelIds.get(i));
-            if (modelIds.get(i).equals(selectedModelId)) {
+            if (modelIds.get(i).equals(effectiveSelected)) {
                 select = i + 1;
             }
             if (modelIds.get(i).equals(current)) {
@@ -1659,9 +1864,36 @@ public class AiIntegrationPage extends AbstractTrystEditorPage {
             }
         }
         if (select == 0 && selectedModelId != null && !selectedModelId.isBlank()) {
+            // The persisted selection is not part of the provider's catalog (and the
+            // provider does not map it): keep the exact identifier visible so the mismatch
+            // stays obvious instead of being hidden. Applying the configuration clears it
+            // explicitly.
             cmbExecModel.add(selectedModelId);
             select = cmbExecModel.getItemCount() - 1;
         }
         cmbExecModel.select(select);
+    }
+
+    /**
+     * The provider's own selectable model identifiers (provider-scoped). Falls back to
+     * the shared catalog when no execution resolver is wired.
+     */
+    private List<String> selectableModelsForProvider(String providerId) {
+        AiExecutionResolver resolver = TrystUiServices.getAiExecutionResolver();
+        if (resolver != null) {
+            return resolver.availableModelsForProvider(providerId);
+        }
+        AiModelRegistryService catalog = TrystUiServices.getAiModelRegistryService();
+        if (catalog == null || providerId == null || providerId.isBlank()) {
+            return List.of();
+        }
+        List<String> modelIds = new ArrayList<>();
+        for (AiModelRegistryService.PublishedModel model : catalog.getModelsForProvider(providerId)) {
+            if (model.available() && model.published() && model.modelIdentifier() != null
+                    && !modelIds.contains(model.modelIdentifier())) {
+                modelIds.add(model.modelIdentifier());
+            }
+        }
+        return modelIds;
     }
 }

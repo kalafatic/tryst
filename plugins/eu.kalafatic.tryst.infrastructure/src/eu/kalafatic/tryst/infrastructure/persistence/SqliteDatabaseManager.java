@@ -25,6 +25,8 @@ public class SqliteDatabaseManager implements UnitOfWork, AutoCloseable {
     private final String jdbcUrl;
     private Connection connection;
     private final Object dbLock = new Object();
+    /** Set by {@link #close()}: an explicitly closed database is terminal until re-initialized. */
+    private volatile boolean closed = false;
 
     public SqliteDatabaseManager(Path databasePath) {
         this.databasePath = Objects.requireNonNull(databasePath, "databasePath must not be null");
@@ -33,6 +35,7 @@ public class SqliteDatabaseManager implements UnitOfWork, AutoCloseable {
 
     public void initialize() {
         synchronized (dbLock) {
+            closed = false;
             try {
                 establishConnection();
                 verifyDatabaseIntegrity(connection);
@@ -166,6 +169,14 @@ public class SqliteDatabaseManager implements UnitOfWork, AutoCloseable {
 
     public Connection getConnection() {
         synchronized (dbLock) {
+            if (closed) {
+                // A explicitly closed database must never be silently reopened: a late
+                // background access after shutdown would otherwise recreate the database
+                // files (WAL/SHM) and resurrect a disposed persistence layer.
+                throw new TrystInfrastructureException(
+                        "The SQLite database has been closed and cannot be reopened implicitly: "
+                                + databasePath);
+            }
             try {
                 if (connection == null || connection.isClosed()) {
                     TrystLog.info(SqliteDatabaseManager.class, "SQLite connection is missing or closed. Reconnecting to " + databasePath);
@@ -231,6 +242,7 @@ public class SqliteDatabaseManager implements UnitOfWork, AutoCloseable {
     @Override
     public void close() {
         synchronized (dbLock) {
+            closed = true;
             if (connection != null) {
                 try {
                     if (!connection.isClosed()) {

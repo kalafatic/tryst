@@ -844,6 +844,22 @@ public class TrystHttpServer implements TrystHttpService {
                 sb.append("}");
             }
             sb.append("]");
+            eu.kalafatic.tryst.domain.env.ExecutionEnvironmentMonitor.AiEnvironmentSummary ai =
+                    snapshot.aiEnvironment();
+            if (ai != null) {
+                sb.append(",\"aiEnvironment\": {");
+                sb.append("\"providerId\": \"").append(escapeJson(ai.providerId())).append("\",");
+                sb.append("\"providerType\": \"").append(escapeJson(ai.providerType())).append("\",");
+                sb.append("\"endpoint\": \"").append(escapeJson(ai.endpoint())).append("\",");
+                sb.append("\"modelId\": \"").append(escapeJson(ai.modelId())).append("\",");
+                sb.append("\"providerEnabled\": ").append(ai.providerEnabled()).append(",");
+                sb.append("\"providerReachable\": ").append(ai.providerReachable()).append(",");
+                sb.append("\"catalogDiscovered\": ").append(ai.catalogDiscovered()).append(",");
+                sb.append("\"modelAvailable\": ").append(ai.modelAvailable()).append(",");
+                sb.append("\"modelLoaded\": ").append(ai.modelLoaded()).append(",");
+                sb.append("\"readiness\": \"").append(ai.readiness().name()).append("\"");
+                sb.append("}");
+            }
             sb.append("}");
             return sb.toString();
         }
@@ -915,34 +931,68 @@ public class TrystHttpServer implements TrystHttpService {
 
         boolean authConfigured = authenticationService != null;
 
-        // AI provider: configuration (endpoint/model) vs connectivity (provider health)
-        // vs actual model availability (published model catalog).
-        String aiEndpoint = null;
-        String aiConfiguredModel = null;
-        boolean aiConnected = false;
-        boolean aiModelAvailable = false;
-        int aiAvailableModelCount = 0;
-        if (aiModelRegistryService != null) {
-            var providers = aiModelRegistryService.getAllProviders();
-            for (var p : providers) {
-                if (p.endpoint() != null && !p.endpoint().isBlank() && aiEndpoint == null) {
-                    aiEndpoint = p.endpoint();
-                }
-                if (p.health() == eu.kalafatic.tryst.domain.ai.AiModelRegistryService.ProviderHealth.ONLINE) {
-                    aiConnected = true;
-                }
+        // AI execution environment: reported from the SAME authoritative resolution used by
+        // the AI Environment connectivity test and the ExecutionEnvironmentMonitor. No
+        // provider-agnostic "any provider has this model" check is performed: model
+        // availability is always scoped to the resolved provider.
+        eu.kalafatic.tryst.domain.ai.AiExecutionResolver.ResolvedExecution aiResolved = null;
+        if (aiExecutionResolver != null) {
+            try {
+                aiResolved = aiExecutionResolver.resolve(null, null);
+            } catch (Exception e) {
+                aiResolved = null;
             }
-            for (var m : aiModelRegistryService.getAllModels()) {
+        }
+        eu.kalafatic.tryst.domain.env.ExecutionEnvironmentMonitor.EnvironmentSnapshot envSnapshot =
+                executionEnvironmentMonitor != null
+                        ? executionEnvironmentMonitor.getSnapshot() : null;
+        eu.kalafatic.tryst.domain.env.ExecutionEnvironmentMonitor.AiEnvironmentSummary envAi =
+                envSnapshot != null ? envSnapshot.aiEnvironment() : null;
+
+        String aiProviderId = aiResolved != null ? aiResolved.providerId()
+                : (envAi != null ? envAi.providerId() : "");
+        String aiProviderType = aiResolved != null ? aiResolved.providerType()
+                : (envAi != null ? envAi.providerType() : "");
+        String aiEndpoint = aiResolved != null && !aiResolved.endpoint().isBlank()
+                ? aiResolved.endpoint() : (envAi != null ? envAi.endpoint() : null);
+        String aiConfiguredModel = aiResolved != null ? aiResolved.modelId()
+                : (envAi != null ? envAi.modelId() : "");
+        boolean aiConnected = envAi != null && envAi.providerReachable();
+        boolean aiCatalogDiscovered = envAi != null && envAi.catalogDiscovered();
+        boolean aiModelAvailable = envAi != null && envAi.modelAvailable();
+        boolean aiModelLoaded = envAi != null && envAi.modelLoaded();
+        String aiModelReadiness = envAi != null ? envAi.readiness().name() : "UNKNOWN";
+        int aiAvailableModelCount = 0;
+        if (aiModelRegistryService != null && aiProviderId != null && !aiProviderId.isBlank()) {
+            for (var m : aiModelRegistryService.getModelsForProvider(aiProviderId)) {
                 if (m.available()) {
                     aiAvailableModelCount++;
                 }
             }
-            aiConfiguredModel = aiModelRegistryService.getDefaultModel();
-            if (aiConfiguredModel != null && !aiConfiguredModel.isBlank()) {
-                final String configuredModel = aiConfiguredModel;
-                aiModelAvailable = aiModelRegistryService.getAllModels().stream()
-                        .anyMatch(m -> m.available() && configuredModel.equals(m.modelIdentifier()));
+        }
+        if (envAi == null && aiModelRegistryService != null && aiProviderId != null
+                && !aiProviderId.isBlank()) {
+            // The monitor has not produced a snapshot yet (startup window): evaluate the
+            // provider-scoped availability directly from the shared catalog.
+            for (var m : aiModelRegistryService.getModelsForProvider(aiProviderId)) {
+                if (m.available() && aiConfiguredModel != null
+                        && aiConfiguredModel.equals(m.modelIdentifier())) {
+                    aiModelAvailable = true;
+                    break;
+                }
             }
+            aiCatalogDiscovered = !aiModelRegistryService
+                    .getModelsForProvider(aiProviderId).isEmpty();
+        }
+        if (!aiConnected) {
+            var infos = aiModelRegistryService != null
+                    ? aiModelRegistryService.getAllProviders() : java.util.List
+                            .<eu.kalafatic.tryst.domain.ai.AiModelRegistryService.AiProviderInfo>of();
+            aiConnected = infos.stream()
+                    .filter(p -> aiProviderId == null || aiProviderId.isBlank()
+                            || aiProviderId.equals(p.id()))
+                    .anyMatch(p -> p.health()
+                            == eu.kalafatic.tryst.domain.ai.AiModelRegistryService.ProviderHealth.ONLINE);
         }
         if (!aiConnected && aiMonitoringService != null) {
             // Live probe as a fallback when the registry does not report ONLINE health.
@@ -994,15 +1044,22 @@ public class TrystHttpServer implements TrystHttpService {
         String dbStatus = !dbConfigured ? "NOT_CONFIGURED" : (dbConnected ? "OPERATIONAL" : "FAILED");
         String httpStatus = httpRunning ? "OPERATIONAL" : "FAILED";
         String authStatus = !authConfigured ? "NOT_CONFIGURED" : (setupReq ? "DEGRADED" : "OPERATIONAL");
-        String aiStatus = aiEndpoint == null ? "NOT_CONFIGURED" : (!aiConnected ? "FAILED" : (aiModelAvailable ? "OPERATIONAL" : "DEGRADED"));
+        boolean aiProviderConfigured = aiProviderId != null && !aiProviderId.isBlank()
+                && aiEndpoint != null && !aiEndpoint.isBlank();
+        boolean aiOperational = "READY".equals(aiModelReadiness)
+                || ("UNKNOWN".equals(aiModelReadiness) && aiModelAvailable);
+        String aiStatus = !aiProviderConfigured ? "NOT_CONFIGURED"
+                : (!aiConnected ? "FAILED" : (aiOperational ? "OPERATIONAL" : "DEGRADED"));
         String workerStatus = !workersConfigured ? "NOT_CONFIGURED" : (workersRunning ? "OPERATIONAL" : "FAILED");
         String poolStatus = !poolConfigured ? "NOT_CONFIGURED" : (missingMirrors > 0 ? "DEGRADED" : "OPERATIONAL");
         String sandboxStatus = !sandboxesConfigured ? "NOT_CONFIGURED" : "OPERATIONAL";
 
         boolean critical = dbConfigured && !dbConnected
                 || workersConfigured && !workersRunning
-                || (aiEndpoint != null && !aiConnected && !setupReq);
-        String health = critical ? "CRITICAL" : ((!aiModelAvailable && aiEndpoint != null) || (authConfigured && setupReq)) ? "DEGRADED" : "OK";
+                || (aiProviderConfigured && !aiConnected && !setupReq);
+        String health = critical ? "CRITICAL"
+                : ((aiProviderConfigured && !aiOperational) || (authConfigured && setupReq))
+                        ? "DEGRADED" : "OK";
 
         StringBuilder sb = new StringBuilder();
         sb.append("{");
@@ -1030,11 +1087,16 @@ public class TrystHttpServer implements TrystHttpService {
         sb.append("\"httpServer\": {\"status\": \"").append(httpStatus).append("\", \"configured\": true, \"running\": ").append(httpRunning).append("},");
         sb.append("\"authentication\": {\"status\": \"").append(authStatus).append("\", \"configured\": ").append(authConfigured)
                 .append(", \"setupRequired\": ").append(setupReq).append("},");
-        sb.append("\"aiProvider\": {\"status\": \"").append(aiStatus).append("\", \"configured\": ").append(aiEndpoint != null)
+        sb.append("\"aiProvider\": {\"status\": \"").append(aiStatus).append("\", \"configured\": ").append(aiProviderConfigured)
+                .append(", \"providerId\": \"").append(escapeJson(aiProviderId != null ? aiProviderId : "")).append("\"")
+                .append(", \"type\": \"").append(escapeJson(aiProviderType != null ? aiProviderType : "")).append("\"")
                 .append(", \"endpoint\": \"").append(escapeJson(aiEndpoint != null ? aiEndpoint : "")).append("\"")
                 .append(", \"connected\": ").append(aiConnected)
                 .append(", \"modelConfigured\": \"").append(escapeJson(aiConfiguredModel != null ? aiConfiguredModel : "")).append("\"")
                 .append(", \"modelAvailable\": ").append(aiModelAvailable)
+                .append(", \"modelLoaded\": ").append(aiModelLoaded)
+                .append(", \"catalogDiscovered\": ").append(aiCatalogDiscovered)
+                .append(", \"modelReadiness\": \"").append(escapeJson(aiModelReadiness)).append("\"")
                 .append(", \"availableModelCount\": ").append(aiAvailableModelCount).append("},");
         sb.append("\"workerSubsystem\": {\"status\": \"").append(workerStatus).append("\", \"configured\": ").append(workersConfigured)
                 .append(", \"running\": ").append(workersRunning)
@@ -4361,6 +4423,12 @@ public class TrystHttpServer implements TrystHttpService {
                                 .toList()
                                 .forEach(aiModelRegistryService::removeModel);
                     }
+                    if ("load".equals(operation) || "unload".equals(operation)) {
+                        // The provider's discoverable model set changes with its loading
+                        // state: refresh the catalog so the AI Environment and readiness
+                        // evaluation observe the new state immediately.
+                        refreshProviderCatalog(providerId, adapter);
+                    }
                     return "{\"success\": true, \"message\": \"Model " + operation + " completed\"}";
                 }
                 return "{\"success\": false, \"error\": \"Provider reported failure or does not support " + operation + "\"}";
@@ -4399,8 +4467,27 @@ public class TrystHttpServer implements TrystHttpService {
             return result;
         }
 
-        private eu.kalafatic.tryst.domain.ai.AIProvider resolveAdapter(String providerId) {
+        /**
+         * Re-discovers the provider's models after a load/unload so the shared catalog
+         * reflects the provider's actual model set. Best-effort and bounded: a discovery
+         * failure never turns a successful load/unload into a failure.
+         */
+        private void refreshProviderCatalog(String providerId,
+                eu.kalafatic.tryst.domain.ai.AIProvider adapter) {
             if (aiProviderRegistry == null) {
+                return;
+            }
+            String id = providerId != null && !providerId.isBlank()
+                    ? providerId : adapter.getProviderId();
+            try {
+                aiProviderRegistry.discoverModels(id).get(30, java.util.concurrent.TimeUnit.SECONDS);
+            } catch (Exception e) {
+                TrystLog.warn(TrystHttpServer.class,
+                        "Model catalog refresh after load/unload failed: " + e.getMessage());
+            }
+        }
+
+        private eu.kalafatic.tryst.domain.ai.AIProvider resolveAdapter(String providerId) {            if (aiProviderRegistry == null) {
                 return null;
             }
             if (providerId != null && !providerId.isBlank()) {
