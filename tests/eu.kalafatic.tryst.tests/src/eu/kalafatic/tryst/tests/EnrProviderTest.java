@@ -28,6 +28,18 @@ class EnrProviderTest {
     private HttpServer stubServer;
     private int stubPort;
     private volatile boolean loaded;
+    /** Family/runtime list payload (loaded models; empty until something is started). */
+    private volatile String familyModelsJson = "[{\"id\":\"ollama:demo:1\",\"name\":\"demo:1\","
+            + "\"provider\":\"ollama\",\"engine\":\"ollama\",\"sizeBytes\":1024,"
+            + "\"available\":true},{\"id\":\"evo-native:demo.evo\",\"name\":\"demo.evo\","
+            + "\"provider\":\"evo-native\",\"engine\":\"evo native\","
+            + "\"sizeBytes\":2048,\"available\":true}]";
+    /** Manager installed-catalog payload (available even when nothing is loaded). */
+    private volatile String catalogModelsJson = "{\"models\":[]}";
+    private volatile int startStatus = 200;
+    private volatile int stopStatus = 200;
+    private volatile String lastStartPayload = "";
+    private volatile String lastStopPayload = "";
 
     @BeforeEach
     void setUp() throws Exception {
@@ -35,11 +47,23 @@ class EnrProviderTest {
         stubServer.createContext("/health", exchange -> respond(exchange, 200,
                 "{\"application\":\"ENR\",\"status\":\"UP\"}"));
         stubServer.createContext("/enr/v1/models", exchange -> respond(exchange, 200,
-                "[{\"id\":\"ollama:demo:1\",\"name\":\"demo:1\",\"provider\":\"ollama\","
-                        + "\"engine\":\"ollama\",\"sizeBytes\":1024,\"available\":true},"
-                        + "{\"id\":\"evo-native:demo.evo\",\"name\":\"demo.evo\","
-                        + "\"provider\":\"evo-native\",\"engine\":\"evo native\","
-                        + "\"sizeBytes\":2048,\"available\":true}]"));
+                familyModelsJson));
+        stubServer.createContext("/api/v1/catalog/models", exchange -> respond(exchange, 200,
+                catalogModelsJson));
+        stubServer.createContext("/api/v1/models/start", exchange -> {
+            lastStartPayload = new String(exchange.getRequestBody().readAllBytes(),
+                    StandardCharsets.UTF_8);
+            respond(exchange, startStatus, startStatus == 200
+                    ? "{\"model\":{\"id\":\"started\",\"loaded\":true}}"
+                    : "{\"error\":{\"code\":\"START_FAILED\",\"message\":\"cannot start\"}}");
+        });
+        stubServer.createContext("/api/v1/models/stop", exchange -> {
+            lastStopPayload = new String(exchange.getRequestBody().readAllBytes(),
+                    StandardCharsets.UTF_8);
+            respond(exchange, stopStatus, stopStatus == 200
+                    ? "{\"stopped\":\"stopped\"}"
+                    : "{\"error\":{\"code\":\"CONFLICT\",\"message\":\"model in use\"}}");
+        });
         stubServer.createContext("/enr/v1/chat", exchange -> {
             byte[] body = exchange.getRequestBody().readAllBytes();
             String payload = new String(body, StandardCharsets.UTF_8);
@@ -93,7 +117,7 @@ class EnrProviderTest {
                 action = id.substring(slash + 1);
             }
             if ("load".equals(action)) {
-                if ("missing".equals(model)) {
+                if ("catalog-only".equals(model) || "missing".equals(model)) {
                     respond(exchange, 404,
                             "{\"code\":\"NOT_FOUND\",\"message\":\"Model not found: " + model + "\"}");
                     return;
@@ -103,6 +127,12 @@ class EnrProviderTest {
                 return;
             }
             if ("unload".equals(action)) {
+                if ("manager-only".equals(model)) {
+                    respond(exchange, 404,
+                            "{\"code\":\"NOT_FOUND\",\"message\":\"Model not loaded: "
+                                    + model + "\"}");
+                    return;
+                }
                 if ("busy".equals(model)) {
                     respond(exchange, 409,
                             "{\"code\":\"CONFLICT\",\"message\":\"Model " + model
@@ -175,6 +205,50 @@ class EnrProviderTest {
         EnrProvider unreachable = new EnrProvider("enr-x", "http://127.0.0.1:1",
                 Duration.ofSeconds(5));
         assertFalse(unreachable.checkConnection().get(10, TimeUnit.SECONDS));
+    }
+
+    @Test
+    void discoversInstalledCatalogWhenNothingIsLoaded() throws Exception {
+        familyModelsJson = "[]";
+        catalogModelsJson = "{\"models\":["
+                + "{\"id\":\"Qwen-Qwen3-14B-GGUF:Q4_K_M\",\"loaded\":false},"
+                + "{\"id\":\"tiny-evo\",\"loaded\":false}]}";
+
+        List<AIProvider.ProviderModelMetadata> models = provider().listAvailableModels()
+                .get(10, TimeUnit.SECONDS);
+        assertEquals(2, models.size(), "the installed catalog must be discovered even when "
+                + "no model is loaded");
+        assertTrue(models.stream().anyMatch(m -> m.name().equals("tiny-evo")));
+    }
+
+    @Test
+    void mergesRuntimeAndCatalogModelsWithoutDuplicates() throws Exception {
+        catalogModelsJson = "{\"models\":[{\"id\":\"ollama:demo:1\"},"
+                + "{\"id\":\"installed-only\"}]}";
+        List<String> ids = provider().listAvailableModels().get(10, TimeUnit.SECONDS)
+                .stream().map(AIProvider.ProviderModelMetadata::name).toList();
+        assertEquals(3, ids.size(), "runtime and catalog models are merged once: " + ids);
+        assertTrue(ids.contains("ollama:demo:1"));
+        assertTrue(ids.contains("evo-native:demo.evo"));
+        assertTrue(ids.contains("installed-only"));
+    }
+
+    @Test
+    void loadFallsBackToTheManagerStartApi() throws Exception {
+        EnrProvider provider = provider();
+        provider.listAvailableModels().get(10, TimeUnit.SECONDS);
+        assertTrue(provider.loadModel("catalog-only").get(15, TimeUnit.SECONDS),
+                "a catalog model that the family load cannot resolve is started by ENR");
+        assertTrue(lastStartPayload.contains("catalog-only"), lastStartPayload);
+    }
+
+    @Test
+    void unloadFallsBackToTheManagerStopApi() throws Exception {
+        EnrProvider provider = provider();
+        provider.listAvailableModels().get(10, TimeUnit.SECONDS);
+        assertTrue(provider.unloadModel("manager-only").get(15, TimeUnit.SECONDS),
+                "a started model that the family unload cannot resolve is stopped by ENR");
+        assertTrue(lastStopPayload.contains("manager-only"), lastStopPayload);
     }
 
     @Test
@@ -288,6 +362,9 @@ class EnrProviderTest {
 
     @Test
     void loadFailurePreservesEnrErrorCodeAndDetails() {
+        // Both lifecycle surfaces reject the model: the family error and the manager error
+        // must both be preserved in the diagnostic message.
+        startStatus = 404;
         try {
             provider().loadModel("missing").get(15, TimeUnit.SECONDS);
             org.junit.jupiter.api.Assertions.fail("expected failure");
@@ -295,8 +372,8 @@ class EnrProviderTest {
             Throwable cause = expected.getCause() != null ? expected.getCause() : expected;
             String message = cause.getMessage();
             assertTrue(message.contains("missing"), message);
+            assertTrue(message.contains("START_FAILED"), message);
             assertTrue(message.contains("NOT_FOUND"), message);
-            assertTrue(message.contains("Model not found"), message);
             assertTrue(message.contains("127.0.0.1:" + stubPort), message);
         }
     }
@@ -331,6 +408,22 @@ class EnrProviderTest {
         assertEquals("unknown-model", provider.resolveModelIdentifier("unknown-model"),
                 "no identifier may be invented for an unknown model");
         assertEquals("", provider.resolveModelIdentifier(""));
+    }
+
+    @Test
+    void doesNotMapDifferentModelsByTagAlone() throws Exception {
+        // The catalog serves a renamed model that shares only the ":Q4_K_M" tag with the
+        // configured identifier. That is a different name and must never be substituted.
+        familyModelsJson = "[{\"id\":\"Qwen-Qwen3-14B-GGUF:Q4_K_M\"}]";
+        EnrProvider provider = provider();
+        provider.listAvailableModels().get(10, TimeUnit.SECONDS);
+
+        assertEquals("hf.co/Qwen/Qwen3-14B-GGUF:Q4_K_M",
+                provider.resolveModelIdentifier("hf.co/Qwen/Qwen3-14B-GGUF:Q4_K_M"),
+                "a shared tag alone must not map one model onto another");
+        assertEquals("Qwen-Qwen3-14B-GGUF:Q4_K_M",
+                provider.resolveModelIdentifier("Qwen-Qwen3-14B-GGUF:Q4_K_M"),
+                "the exact catalog identifier is preserved");
     }
 
     @Test

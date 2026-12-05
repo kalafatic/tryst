@@ -88,6 +88,9 @@ public class AiDiagnosticDialog extends Dialog {
     private Button verifyButton;
     private Button askButton;
     private Composite technicalComposite;
+    private org.eclipse.swt.custom.ScrolledComposite scrolled;
+    private Composite contentComposite;
+    private static final int CONTENT_WIDTH = 760;
 
     public AiDiagnosticDialog(Shell parent, Diagnostic diagnostic,
             DiagnosticService diagnosticService, AiDiagnosticExplainer explainer,
@@ -106,15 +109,23 @@ public class AiDiagnosticDialog extends Dialog {
     protected void configureShell(Shell shell) {
         super.configureShell(shell);
         shell.setText("Diagnostic — " + (diagnostic == null ? "Unknown problem" : diagnostic.title()));
-        shell.setMinimumSize(640, 480);
+        // Bound the dialog to the screen: long diagnoses scroll inside the dialog instead
+        // of growing it beyond the display.
+        org.eclipse.swt.graphics.Rectangle bounds = shell.getDisplay().getPrimaryMonitor() != null
+                ? shell.getDisplay().getPrimaryMonitor().getBounds()
+                : shell.getDisplay().getBounds();
+        int width = Math.max(620, Math.min(880, bounds.width - 160));
+        int height = Math.max(440, Math.min(780, bounds.height - 140));
+        shell.setSize(width, height);
+        shell.setMinimumSize(560, 360);
     }
 
     @Override
     protected Control createDialogArea(Composite parent) {
         Composite area = (Composite) super.createDialogArea(parent);
         GridLayout layout = new GridLayout(1, false);
-        layout.marginHeight = 10;
-        layout.marginWidth = 10;
+        layout.marginHeight = 8;
+        layout.marginWidth = 8;
         area.setLayout(layout);
 
         if (diagnostic == null) {
@@ -122,21 +133,35 @@ public class AiDiagnosticDialog extends Dialog {
             return area;
         }
 
+        // Scrollable diagnosis body. The next/previous action bar stays outside the
+        // scroller so the primary controls remain reachable regardless of content length.
+        scrolled = new org.eclipse.swt.custom.ScrolledComposite(area, SWT.V_SCROLL);
+        scrolled.setLayoutData(new GridData(SWT.FILL, SWT.FILL, true, true));
+        scrolled.setExpandHorizontal(true);
+        scrolled.setExpandVertical(false);
+        scrolled.setShowFocusedControl(true);
+        scrolled.setAlwaysShowScrollBars(false);
+
+        Composite content = new Composite(scrolled, SWT.NONE);
+        content.setLayout(new GridLayout(1, false));
+        contentComposite = content;
+        Composite body = content;
+
         // Title + severity
-        Label title = new Label(area, SWT.WRAP);
+        Label title = new Label(body, SWT.WRAP);
         title.setText(diagnostic.title());
         title.setFont(org.eclipse.jface.resource.JFaceResources.getFontRegistry()
                 .getBold(org.eclipse.jface.resource.JFaceResources.DEFAULT_FONT));
-        title.setForeground(severityColor(area.getDisplay(), diagnostic));
+        title.setForeground(severityColor(body.getDisplay(), diagnostic));
         title.setLayoutData(new GridData(SWT.FILL, SWT.TOP, true, false));
 
-        createWrappedLabel(area, "Severity: " + diagnostic.severity().name()
+        createWrappedLabel(body, "Severity: " + diagnostic.severity().name()
                 + "    Component: " + diagnostic.component(), false);
 
-        createSection(area, "What happened", diagnostic.explanation());
+        createSection(body, "What happened", diagnostic.explanation());
 
         // Root cause with explicit confidence
-        Group rootCause = createGroup(area, "Root cause");
+        Group rootCause = createGroup(body, "Root cause");
         createWrappedLabel(rootCause,
                 "Confidence: " + diagnostic.confidence().name(), true);
         createWrappedLabel(rootCause, diagnostic.rootCause().isBlank()
@@ -145,7 +170,7 @@ public class AiDiagnosticDialog extends Dialog {
         createWrappedLabel(rootCause, "Observed: " + diagnostic.observedState(), false);
 
         // Evidence
-        Group evidence = createGroup(area, "Evidence");
+        Group evidence = createGroup(body, "Evidence");
         StringBuilder evidenceText = new StringBuilder();
         for (DiagnosticEvidence item : diagnostic.evidence()) {
             if (evidenceText.length() > 0) {
@@ -157,21 +182,42 @@ public class AiDiagnosticDialog extends Dialog {
                 ? "No supporting evidence was recorded." : evidenceText.toString(), 4);
 
         // Solutions
-        createSolutionsSection(area);
+        createSolutionsSection(body);
 
         // Verification state
-        stateLabel = new Label(area, SWT.WRAP);
+        stateLabel = new Label(body, SWT.WRAP);
         stateLabel.setText(stateText(DiagnosticStatus.DETECTED, null));
         stateLabel.setLayoutData(new GridData(SWT.FILL, SWT.TOP, true, false));
-        verificationLabel = new Label(area, SWT.WRAP);
+        verificationLabel = new Label(body, SWT.WRAP);
         verificationLabel.setText("");
         verificationLabel.setLayoutData(new GridData(SWT.FILL, SWT.TOP, true, false));
 
-        createActionBar(area);
-        createTechnicalDetailsSection(area);
-        createConversationSection(area);
+        createTechnicalDetailsSection(body);
+        createConversationSection(body);
+
+        scrolled.setContent(content);
+        content.setSize(content.computeSize(CONTENT_WIDTH, SWT.DEFAULT));
+        scrolled.setMinSize(content.getSize());
+        scrolled.addListener(SWT.Resize, e -> resizeContent());
 
         return area;
+    }
+
+    /**
+     * Re-wraps the scrollable body at the current viewport width and updates the scrolled
+     * minimum height so the vertical scrollbar appears exactly when needed.
+     */
+    private void resizeContent() {
+        if (scrolled == null || scrolled.isDisposed()
+                || contentComposite == null || contentComposite.isDisposed()) {
+            return;
+        }
+        int width = Math.max(320, scrolled.getClientArea().width);
+        org.eclipse.swt.graphics.Point size =
+                contentComposite.computeSize(width, SWT.DEFAULT, true);
+        contentComposite.setSize(size);
+        scrolled.setMinSize(size);
+        scrolled.getParent().layout(true, true);
     }
 
     // ------------------------------------------------------------------
@@ -206,35 +252,6 @@ public class AiDiagnosticDialog extends Dialog {
         }
     }
 
-    private void createActionBar(Composite parent) {
-        Composite bar = new Composite(parent, SWT.NONE);
-        bar.setLayout(new GridLayout(4, true));
-        bar.setLayoutData(new GridData(SWT.FILL, SWT.TOP, true, false));
-
-        applyButton = new Button(bar, SWT.PUSH);
-        applyButton.setText("Apply Selected Solution");
-        applyButton.setLayoutData(new GridData(SWT.FILL, SWT.CENTER, true, false));
-        applyButton.setEnabled(!actions.isEmpty());
-        applyButton.addListener(SWT.Selection, e -> applySelectedAction());
-
-        verifyButton = new Button(bar, SWT.PUSH);
-        verifyButton.setText("Re-run Verification");
-        verifyButton.setLayoutData(new GridData(SWT.FILL, SWT.CENTER, true, false));
-        verifyButton.setEnabled(verification != null);
-        verifyButton.addListener(SWT.Selection, e -> runVerification());
-
-        askButton = new Button(bar, SWT.PUSH);
-        askButton.setText("Ask AI");
-        askButton.setLayoutData(new GridData(SWT.FILL, SWT.CENTER, true, false));
-        askButton.setEnabled(explainer != null && explainer.available());
-        askButton.addListener(SWT.Selection, e -> askAi("Explain this diagnosis in practical terms."));
-
-        Button close = new Button(bar, SWT.PUSH);
-        close.setText("Close");
-        close.setLayoutData(new GridData(SWT.FILL, SWT.CENTER, true, false));
-        close.addListener(SWT.Selection, e -> close());
-    }
-
     private void createTechnicalDetailsSection(Composite parent) {
         Composite toggleRow = new Composite(parent, SWT.NONE);
         toggleRow.setLayout(new GridLayout(2, false));
@@ -266,6 +283,7 @@ public class AiDiagnosticDialog extends Dialog {
             GridData gd = (GridData) technicalComposite.getLayoutData();
             gd.exclude = !visible;
             technicalComposite.getParent().layout(true, true);
+            resizeContent();
         });
     }
 
@@ -387,6 +405,7 @@ public class AiDiagnosticDialog extends Dialog {
         appendConversation("Verification: " + (outcome.success() ? "resolved" : "not resolved")
                 + " — " + outcome.message());
         getShell().layout(true, true);
+        resizeContent();
     }
 
     private void askAi(String question) {
@@ -397,10 +416,14 @@ public class AiDiagnosticDialog extends Dialog {
             questionField.setText("");
         }
         appendConversation("You: " + question);
-        askButton.setEnabled(false);
+        if (askButton != null && !askButton.isDisposed()) {
+            askButton.setEnabled(false);
+        }
         CompletableFuture.supplyAsync(() -> explainer.ask(diagnostic, question, conversation))
                 .whenComplete((answer, error) -> Display.getDefault().asyncExec(() -> {
-                    askButton.setEnabled(explainer.available());
+                    if (askButton != null && !askButton.isDisposed()) {
+                        askButton.setEnabled(explainer.available());
+                    }
                     Optional<String> text = error == null ? answer : Optional.empty();
                     appendConversation(text.isPresent()
                             ? "AI: " + text.get()
@@ -412,6 +435,7 @@ public class AiDiagnosticDialog extends Dialog {
     private void setState(DiagnosticStatus status, String note) {
         stateLabel.setText(stateText(status, note));
         getShell().layout(true, true);
+        resizeContent();
     }
 
     private void resolveStatus(DiagnosticStatus status, String note) {
@@ -422,13 +446,19 @@ public class AiDiagnosticDialog extends Dialog {
     }
 
     private void setButtonsEnabled(boolean enabled) {
-        applyButton.setEnabled(enabled && !actions.isEmpty());
-        verifyButton.setEnabled(enabled && verification != null);
-        if (askButton != null) {
+        if (applyButton != null && !applyButton.isDisposed()) {
+            applyButton.setEnabled(enabled && !actions.isEmpty());
+        }
+        if (verifyButton != null && !verifyButton.isDisposed()) {
+            verifyButton.setEnabled(enabled && verification != null);
+        }
+        if (askButton != null && !askButton.isDisposed()) {
             askButton.setEnabled(enabled && explainer != null && explainer.available());
         }
         for (Button button : actionButtons) {
-            button.setEnabled(enabled);
+            if (!button.isDisposed()) {
+                button.setEnabled(enabled);
+            }
         }
     }
 
@@ -562,18 +592,35 @@ public class AiDiagnosticDialog extends Dialog {
                 : display.getSystemColor(SWT.COLOR_DARK_RED);
     }
 
+    private static final int APPLY_ID = 2001;
+    private static final int VERIFY_ID = 2002;
+    private static final int ASK_ID = 2003;
+
+    /**
+     * Primary actions live in the JFace button bar: it is always visible, outside the
+     * scrollable diagnosis body, so a recommended resolution can always be applied even
+     * when the diagnosis is long.
+     */
     @Override
     protected void createButtonsForButtonBar(Composite parent) {
+        applyButton = createButton(parent, APPLY_ID, "Apply Selected Solution", true);
+        applyButton.setEnabled(!actions.isEmpty());
+        verifyButton = createButton(parent, VERIFY_ID, "Re-run Verification", false);
+        verifyButton.setEnabled(verification != null);
+        askButton = createButton(parent, ASK_ID, "Ask AI", false);
+        askButton.setEnabled(explainer != null && explainer.available());
         createButton(parent, IDialogConstants.CLOSE_ID, IDialogConstants.CLOSE_LABEL, false);
     }
 
     @Override
     protected void buttonPressed(int buttonId) {
-        if (buttonId == IDialogConstants.CLOSE_ID) {
-            close();
-            return;
+        switch (buttonId) {
+            case APPLY_ID -> applySelectedAction();
+            case VERIFY_ID -> runVerification();
+            case ASK_ID -> askAi("Explain this diagnosis in practical terms.");
+            case IDialogConstants.CLOSE_ID -> close();
+            default -> super.buttonPressed(buttonId);
         }
-        super.buttonPressed(buttonId);
     }
 
     /** Risk label used by callers that display a compact summary. */

@@ -19,6 +19,8 @@ import java.util.concurrent.TimeUnit;
 public class AiResolutionActionExecutor implements ResolutionActionExecutor {
 
     private static final long ACTION_TIMEOUT_SECONDS = 60;
+    /** Starting a multi-gigabyte model can legitimately take several minutes. */
+    private static final long MODEL_LOAD_TIMEOUT_SECONDS = 600;
 
     private final AiProviderRegistry providerRegistry;
     private final AiExecutionResolver resolver;
@@ -148,7 +150,7 @@ public class AiResolutionActionExecutor implements ResolutionActionExecutor {
                     "No adapter is registered for provider \"" + providerId + "\".", "");
         }
         Boolean loaded = adapter.get().loadModel(modelId)
-                .get(ACTION_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+                .get(MODEL_LOAD_TIMEOUT_SECONDS, TimeUnit.SECONDS);
         if (!Boolean.TRUE.equals(loaded)) {
             return ResolutionResult.failure(
                     "Provider \"" + providerId + "\" did not confirm loading model \""

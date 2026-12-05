@@ -553,30 +553,47 @@ public final class AiDiagnosticRules {
     // ------------------------------------------------------------------
 
     /**
-     * Orders the provider's available models so the most relevant replacements come first:
-     * a model of the same engine family as the requested identifier (an Ollama-style name
-     * prefers {@code ollama:} entries, a {@code .gguf} prefers llama-cpp, a {@code .evo}
-     * prefers evo-native), then the remaining catalog order.
+     * Orders the provider's available models by relevance to the requested identifier so
+     * the most plausible replacement is offered first:
+     * <ol>
+     *   <li>models served by the same engine family (an Ollama-style name prefers
+     *       {@code ollama:} entries, {@code .gguf} prefers llama-cpp, {@code .evo}
+     *       prefers evo-native);</li>
+     *   <li>models whose name shares significant tokens with the requested model
+     *       (for example {@code Qwen-Qwen3-14B-GGUF:Q4_K_M} for
+     *       {@code hf.co/Qwen/Qwen3-14B-GGUF:Q4_K_M});</li>
+     *   <li>the provider's catalog order for equally relevant models.</li>
+     * </ol>
      */
     private static List<DiagnosticRequest.AvailableModel> suggestedModels(
             DiagnosticRequest request) {
         List<DiagnosticRequest.AvailableModel> models = request.availableModels();
-        String preferred = preferredEngine(request.modelId());
-        if (preferred.isBlank() || models.isEmpty()) {
+        if (models.isEmpty()) {
             return models;
         }
-        List<DiagnosticRequest.AvailableModel> ordered = new ArrayList<>(models.size());
-        for (DiagnosticRequest.AvailableModel model : models) {
-            if (model.modelId().startsWith(preferred + ":")) {
-                ordered.add(model);
-            }
-        }
-        for (DiagnosticRequest.AvailableModel model : models) {
-            if (!ordered.contains(model)) {
-                ordered.add(model);
-            }
-        }
+        String requested = request.modelId();
+        String preferred = preferredEngine(requested);
+        List<DiagnosticRequest.AvailableModel> ordered = new ArrayList<>(models);
+        ordered.sort((a, b) -> Integer.compare(
+                relevance(requested, b.modelId(), preferred),
+                relevance(requested, a.modelId(), preferred)));
         return ordered;
+    }
+
+    private static int relevance(String requested, String candidate, String preferredEngine) {
+        int score = 0;
+        if (preferredEngine != null && !preferredEngine.isBlank()
+                && candidate.startsWith(preferredEngine + ":")) {
+            score += 40;
+        }
+        String normalizedCandidate = candidate == null ? "" : candidate.toLowerCase(Locale.ROOT);
+        String normalizedRequested = requested == null ? "" : requested.toLowerCase(Locale.ROOT);
+        for (String token : normalizedRequested.split("[^a-z0-9]+")) {
+            if (token.length() >= 3 && normalizedCandidate.contains(token)) {
+                score += token.length();
+            }
+        }
+        return score;
     }
 
     private static String preferredEngine(String modelId) {

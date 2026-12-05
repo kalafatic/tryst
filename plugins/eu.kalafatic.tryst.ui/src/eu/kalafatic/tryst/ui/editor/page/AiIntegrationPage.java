@@ -1100,6 +1100,20 @@ public class AiIntegrationPage extends AbstractTrystEditorPage {
             return;
         }
 
+        // Providers that only serve explicitly loaded models (ENR) reject inference until
+        // the model is loaded. Detect that before sending a request that is guaranteed to
+        // fail, and present the MODEL_NOT_LOADED diagnosis with its one-click load action.
+        AIProvider.ModelLoadingState loadingState = modelLoadingStateOf(resolved);
+        if (loadingState == AIProvider.ModelLoadingState.NOT_LOADED) {
+            lblStatus.setText("MODEL NOT LOADED — LOAD IT FROM THE DIAGNOSTIC");
+            logInferenceDiagnostics(resolved, "connectivity_test", 0, 0, "BLOCKED",
+                    "model not loaded by provider " + resolved.providerId());
+            openConnectivityDiagnostic(resolved,
+                    "The selected model is not loaded by provider '" + resolved.providerId()
+                            + "'.", connectivityDetails(resolved));
+            return;
+        }
+
         lblStatus.setText("Testing inference (" + resolved.providerId() + " / "
                 + resolved.modelId() + ")...");
         long startedAt = System.currentTimeMillis();
@@ -1113,6 +1127,29 @@ public class AiIntegrationPage extends AbstractTrystEditorPage {
                         outcome == null ? "Inference failed" : outcome.message()));
             }
         });
+    }
+
+    /**
+     * Loading state of the selected model in the resolved provider's backend. Returns
+     * {@code UNKNOWN} for providers that load on demand or when the probe is inconclusive,
+     * so readiness is never blocked on a provider that does not pre-load models.
+     */
+    private AIProvider.ModelLoadingState modelLoadingStateOf(
+            AiExecutionResolver.ResolvedExecution resolved) {
+        AiProviderRegistry registry = TrystUiServices.getAiProviderRegistry();
+        if (registry == null || resolved == null || !resolved.hasModel()) {
+            return AIProvider.ModelLoadingState.UNKNOWN;
+        }
+        java.util.Optional<AIProvider> adapter = registry.findAdapter(resolved.providerId());
+        if (adapter.isEmpty() || !adapter.get().supportsExplicitModelLoading()) {
+            return AIProvider.ModelLoadingState.UNKNOWN;
+        }
+        try {
+            return adapter.get().modelLoadingState(resolved.modelId())
+                    .get(10, java.util.concurrent.TimeUnit.SECONDS);
+        } catch (Exception e) {
+            return AIProvider.ModelLoadingState.UNKNOWN;
+        }
     }
 
     /** Result of one inference attempt: used by the test and by resolution verification. */

@@ -82,10 +82,28 @@ On failure the page:
 5. after an approved action, re-resolves the configuration and reruns real inference to
    verify the resolution.
 
-For the reported configuration (provider `enr-default`, model
-`hf.co/Qwen/Qwen3-14B-GGUF:Q4_K_M`, endpoint `http://localhost:28780`) the diagnosis is
-`AI_MODEL_BELONGS_TO_ANOTHER_PROVIDER` with `CONFIRMED` confidence: the ENR service is
-reachable, the model is absent from ENR's catalog and present in Ollama's catalog.
+For a configuration that pairs a provider with a model served by another provider, the
+diagnosis is `AI_MODEL_BELONGS_TO_ANOTHER_PROVIDER` with `CONFIRMED` confidence: the
+service is reachable, the model is absent from the resolved provider's catalog and present
+in another provider's catalog. When the catalog is empty the diagnosis is
+`AI_CATALOG_NOT_DISCOVERED`, and when a catalog model exists but the provider has not loaded
+it the diagnosis is `AI_MODEL_NOT_LOADED` (with a one-click load).
+
+Suggested replacement models are ordered by relevance: same engine family first, then
+models whose name shares significant tokens with the requested identifier, then catalog
+order. Name similarity is used only for *suggestion*; identifier resolution itself never
+substitutes a different model.
+
+The dialog bounds itself to the screen and scrolls its content vertically. The primary
+actions (Apply Selected Solution, Re-run Verification, Ask AI, Close) live in the dialog
+button bar, which is always visible regardless of the diagnosis length.
+
+The AI Connectivity Test detects a model that the provider has not loaded *before* sending
+a request that is guaranteed to be rejected, and presents the `AI_MODEL_NOT_LOADED`
+diagnosis with a one-click load. Applying it uses the provider's real lifecycle surface
+(ENR: family load, falling back to the manager start API for installed-catalog models),
+then re-runs real inference to verify the resolution. Model start requests use a dedicated
+long timeout because loading a multi-gigabyte model can take minutes.
 
 ## 7. Extension points
 

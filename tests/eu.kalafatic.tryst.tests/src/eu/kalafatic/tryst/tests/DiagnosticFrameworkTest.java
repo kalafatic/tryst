@@ -200,6 +200,29 @@ class DiagnosticFrameworkTest {
     }
 
     @Test
+    void suggestsTheMostRelevantAvailableModel() {
+        DiagnosticRequest request = DiagnosticRequest.builder("ai_connectivity_test",
+                        DiagnosticCategory.AI_MODEL)
+                .component("AI Connectivity Test")
+                .provider("enr-default", "ENR", "http://localhost:28780")
+                .model(QWEN)
+                .reachability(true, true, false)
+                .availableModels(List.of(
+                        new DiagnosticRequest.AvailableModel("tiny-evo", false),
+                        new DiagnosticRequest.AvailableModel("evo", false),
+                        new DiagnosticRequest.AvailableModel(
+                                "Qwen-Qwen3-14B-GGUF:Q4_K_M", false)))
+                .build();
+
+        Diagnostic diagnostic = engine.diagnose(request);
+        assertEquals("AI_MODEL_NOT_AVAILABLE", diagnostic.id());
+        ResolutionAction recommended = diagnostic.recommendedAction().orElseThrow();
+        assertEquals(ResolutionActionType.SELECT_MODEL, recommended.type());
+        assertEquals("Qwen-Qwen3-14B-GGUF:Q4_K_M", recommended.parameter("modelId"),
+                "the closest name match must be recommended before unrelated catalog models");
+    }
+
+    @Test
     void genericRulesServeOtherSubsystemsWithoutAiRulesInterfering() {
         DiagnosticEngine general = new DiagnosticEngine(GeneralDiagnosticRules.all());
 

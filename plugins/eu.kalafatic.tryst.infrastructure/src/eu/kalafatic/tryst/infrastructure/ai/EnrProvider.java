@@ -32,6 +32,12 @@ public class EnrProvider implements AIProvider {
     private static final List<String> ENGINE_PRIORITY =
             List.of("ollama", "evo-native", "llama-cpp");
 
+    /**
+     * Loading a large model (multi-gigabyte GGUF) can take several minutes. The chat
+     * timeout is intentionally shorter and must not bound the load request.
+     */
+    private static final Duration MODEL_LOAD_TIMEOUT = Duration.ofMinutes(10);
+
     private final String providerId;
     private final String endpoint;
     private final Duration timeout;
@@ -101,66 +107,120 @@ public class EnrProvider implements AIProvider {
         });
     }
 
+    /**
+     * Discovers every model ENR can serve.
+     *
+     * <p>ENR exposes two different model surfaces:</p>
+     * <ul>
+     *   <li>{@code GET /enr/v1/models} — the family/runtime surface: models currently
+     *       loaded by the runtime (plus the unified engine-qualified list on newer
+     *       builds). It is empty when nothing is loaded.</li>
+     *   <li>{@code GET /api/v1/catalog/models} — the installed model catalog: every model
+     *       ENR can start (Ollama-sourced and local artifacts), independent of whether it
+     *       is loaded.</li>
+     * </ul>
+     *
+     * <p>Discovery merges both (family ids first, catalog ids added), so the AI
+     * Environment lists all registered models even when no model is currently loaded.
+     * Catalog ids are exactly the ids the ENR runtime accepts once the model is started.
+     * Discovery only fails when both surfaces are unusable.</p>
+     */
     @Override
     public CompletableFuture<List<ProviderModelMetadata>> listAvailableModels() {
         return CompletableFuture.supplyAsync(() -> {
+            java.util.LinkedHashSet<String> ids = new java.util.LinkedHashSet<>();
+            String familyError = null;
+            String catalogError = null;
+
             try {
-                HttpRequest request = HttpRequest.newBuilder()
-                        .uri(URI.create(endpoint + "/enr/v1/models"))
-                        .timeout(Duration.ofSeconds(15))
-                        .GET().build();
-                HttpResponse<String> response = httpClient.send(request,
-                        HttpResponse.BodyHandlers.ofString());
-                if (response.statusCode() != 200) {
-                    throw new TrystInfrastructureException(
-                            "Failed to fetch models from ENR: HTTP "
-                                    + response.statusCode());
+                HttpResponse<String> family = sendGet("/enr/v1/models", 15);
+                if (family.statusCode() == 200) {
+                    ids.addAll(parseModelIds(family.body()));
+                } else {
+                    familyError = "GET /enr/v1/models -> HTTP " + family.statusCode();
                 }
-                List<ProviderModelMetadata> models = new ArrayList<>();
-                String body = response.body();
-                int index = 0;
-                while ((index = body.indexOf("\"id\"", index)) >= 0) {
-                    int colon = body.indexOf(':', index + 4);
-                    if (colon < 0) {
-                        break;
-                    }
-                    int startQuote = body.indexOf('"', colon + 1);
-                    if (startQuote < 0) {
-                        break;
-                    }
-                    int endQuote = body.indexOf('"', startQuote + 1);
-                    if (endQuote < 0) {
-                        break;
-                    }
-                    String id = body.substring(startQuote + 1, endQuote);
-                    if (!id.isBlank()) {
-                        models.add(new ProviderModelMetadata(id, 0, "", "standard",
-                                "", ""));
-                    }
-                    index = endQuote + 1;
-                }
-                // Publish the parsed namespace for identifier resolution. The cache is
-                // replaced atomically after a complete, successful discovery.
-                List<String> ids = new ArrayList<>(models.size());
-                for (ProviderModelMetadata model : models) {
-                    ids.add(model.name());
-                }
-                this.catalogIds = List.copyOf(ids);
-                return models;
             } catch (Exception e) {
-                throw new TrystInfrastructureException(
-                        "ENR model discovery failed: " + e.getMessage(), e);
+                familyError = "GET /enr/v1/models -> " + messageOf(e);
             }
+
+            try {
+                HttpResponse<String> catalog = sendGet("/api/v1/catalog/models", 20);
+                if (catalog.statusCode() == 200) {
+                    ids.addAll(parseModelIds(catalog.body()));
+                } else {
+                    catalogError = "GET /api/v1/catalog/models -> HTTP " + catalog.statusCode();
+                }
+            } catch (Exception e) {
+                catalogError = "GET /api/v1/catalog/models -> " + messageOf(e);
+            }
+
+            if (ids.isEmpty() && familyError != null && catalogError != null) {
+                throw new TrystInfrastructureException(
+                        "ENR model discovery failed: " + familyError + "; " + catalogError);
+            }
+
+            List<ProviderModelMetadata> models = new ArrayList<>(ids.size());
+            for (String id : ids) {
+                models.add(new ProviderModelMetadata(id, 0, "", "standard", "", ""));
+            }
+            // Publish the merged namespace for identifier resolution.
+            this.catalogIds = List.copyOf(ids);
+            if (models.isEmpty()) {
+                TrystLog.warn(EnrProvider.class,
+                        "ENR reports no models (runtime and installed catalog are both empty)"
+                                + (catalogError == null ? "" : " [" + catalogError + "]"));
+            }
+            return models;
         });
     }
 
     /**
-     * ENR model namespace resolution. ENR publishes one namespace per engine
-     * ({@code ollama:<model>}, {@code evo-native:<file>}, {@code llama-cpp:<file>}) and its
-     * chat surface requires the engine-qualified identifier. A configuration that stores a
-     * bare model name (for example an Ollama identifier such as
-     * {@code hf.co/Qwen/Qwen3-14B-GGUF:Q4_K_M}) is mapped to the catalog id ENR actually
-     * serves. No identifier is ever invented: an unmatched value is returned unchanged.
+     * Extracts every {@code "id"} string value from an ENR model list payload. Both the
+     * family list and the manager catalog expose the model identifier as {@code id}.
+     */
+    private static List<String> parseModelIds(String body) {
+        List<String> ids = new ArrayList<>();
+        if (body == null) {
+            return ids;
+        }
+        int index = 0;
+        while ((index = body.indexOf("\"id\"", index)) >= 0) {
+            int colon = body.indexOf(':', index + 4);
+            if (colon < 0) {
+                break;
+            }
+            int startQuote = body.indexOf('"', colon + 1);
+            if (startQuote < 0) {
+                break;
+            }
+            int endQuote = body.indexOf('"', startQuote + 1);
+            if (endQuote < 0) {
+                break;
+            }
+            String id = body.substring(startQuote + 1, endQuote);
+            if (!id.isBlank()) {
+                ids.add(id);
+            }
+            index = endQuote + 1;
+        }
+        return ids;
+    }
+
+    /**
+     * ENR model namespace resolution. ENR builds may publish engine-qualified ids
+     * ({@code ollama:<model>}, {@code evo-native:<file>}, {@code llama-cpp:<file>}), so a
+     * bare configured name is mapped to the catalog id ENR serves.
+     *
+     * <p>Only safe, auditable mappings are performed:</p>
+     * <ol>
+     *   <li>the exact catalog id;</li>
+     *   <li>the engine-qualified form of the exact id ({@code ollama:<id>} …);</li>
+     *   <li>a stale <b>known engine</b> prefix whose remainder exactly equals a catalog
+     *       id ({@code ollama:<id>} when the catalog serves {@code <id>}).</li>
+     * </ol>
+     * Name similarity (for example two models sharing only the tag {@code :Q4_K_M}) is
+     * never used: an unknown model must not be silently substituted with a different one.
+     * When nothing matches, the input is returned unchanged.
      */
     @Override
     public String resolveModelIdentifier(String model) {
@@ -175,38 +235,32 @@ public class EnrProvider implements AIProvider {
         if (ids.contains(trimmed)) {
             return trimmed;
         }
-        // Bare model name → its engine-qualified catalog id.
+        // Bare model name → its engine-qualified catalog id (unified ENR builds).
         for (String engine : ENGINE_PRIORITY) {
             String candidate = engine + ":" + trimmed;
             if (ids.contains(candidate)) {
                 return candidate;
             }
         }
+        // A stale engine prefix on an otherwise known model name.
         int colon = trimmed.indexOf(':');
         if (colon > 0) {
-            String suffix = trimmed.substring(colon + 1);
-            if (!suffix.isBlank()) {
-                // A qualified id whose engine prefix is stale/unknown: find the catalog id
-                // that serves the same model name.
+            String prefix = trimmed.substring(0, colon);
+            String remainder = trimmed.substring(colon + 1);
+            if (ENGINE_PRIORITY.contains(prefix) && !remainder.isBlank()) {
                 for (String engine : ENGINE_PRIORITY) {
-                    String candidate = engine + ":" + suffix;
+                    String candidate = engine + ":" + remainder;
                     if (ids.contains(candidate)) {
                         return candidate;
                     }
                 }
                 for (String id : ids) {
                     int split = id.indexOf(':');
-                    if (split > 0 && id.substring(split + 1).equals(suffix)) {
+                    if (split > 0 && ENGINE_PRIORITY.contains(id.substring(0, split))
+                            && id.substring(split + 1).equals(remainder)) {
                         return id;
                     }
                 }
-            }
-        }
-        // An unqualified file name served by a file-based engine.
-        for (String id : ids) {
-            int split = id.indexOf(':');
-            if (split > 0 && id.substring(split + 1).equals(trimmed)) {
-                return id;
             }
         }
         return model;
@@ -284,23 +338,97 @@ public class EnrProvider implements AIProvider {
     }
 
     /**
-     * Loads a model into the ENR runtime via {@code POST /enr/v1/models/{id}/load}.
-     * Only models present in ENR's model directories can be loaded; the error code and
-     * message returned by ENR are preserved for diagnostics.
+     * Loads a model into the ENR runtime.
+     *
+     * <p>Two lifecycle surfaces exist and both are required: the family API
+     * ({@code POST /enr/v1/models/{id}/load}) loads file-based runtime models, while the
+     * manager API ({@code POST /api/v1/models/start}) starts models that are installed in
+     * ENR's catalog (for example Ollama-sourced models). The load succeeds when either
+     * surface confirms it; the ENR error code/message of the last attempt is preserved.</p>
      */
     @Override
     public CompletableFuture<Boolean> loadModel(String model) {
-        return postModelAction(resolveModelIdentifier(model), "load");
+        return CompletableFuture.supplyAsync(() -> {
+            String id = requireModelId(model, "load");
+            String familyError;
+            try {
+                HttpResponse<String> family = sendPost(
+                        "/enr/v1/models/" + encodeId(id) + "/load", "{}", loadTimeout());
+                if (family.statusCode() == 200) {
+                    return true;
+                }
+                if (!fallbackAllowed(family.statusCode())) {
+                    // A conflict/authorization/runtime error is authoritative: retrying the
+                    // same operation on the manager surface would hide ENR's diagnosis.
+                    throw new TrystInfrastructureException(
+                            modelActionError("load", family.statusCode(), family.body(), id));
+                }
+                familyError = "family load HTTP " + family.statusCode() + ": " + family.body();
+            } catch (TrystInfrastructureException e) {
+                throw e;
+            } catch (Exception e) {
+                familyError = "family load failed: " + messageOf(e);
+            }
+            try {
+                HttpResponse<String> started = sendPost("/api/v1/models/start",
+                        "{\"id\":\"" + escapeJson(id) + "\"}", loadTimeout());
+                if (started.statusCode() == 200) {
+                    return true;
+                }
+                throw new TrystInfrastructureException(
+                        modelActionError("load", started.statusCode(), started.body(), id)
+                                + "\n" + familyError);
+            } catch (TrystInfrastructureException e) {
+                throw e;
+            } catch (Exception e) {
+                throw new TrystInfrastructureException("ENR model load failed for '" + id
+                        + "': " + messageOf(e) + " (" + familyError + ")", e);
+            }
+        });
     }
 
     /**
-     * Unloads a model from the ENR runtime via {@code POST /enr/v1/models/{id}/unload}.
-     * ENR rejects unloading a model with active sessions (HTTP 409) unless forced; the
-     * failure is reported with ENR's own code and message.
+     * Unloads a model from the ENR runtime: the family unload releases a runtime instance;
+     * the manager stop is used when the model was started through the catalog API.
      */
     @Override
     public CompletableFuture<Boolean> unloadModel(String model) {
-        return postModelAction(resolveModelIdentifier(model), "unload");
+        return CompletableFuture.supplyAsync(() -> {
+            String id = requireModelId(model, "unload");
+            String familyError;
+            try {
+                HttpResponse<String> family = sendPost(
+                        "/enr/v1/models/" + encodeId(id) + "/unload", "{}");
+                if (family.statusCode() == 200) {
+                    return true;
+                }
+                if (!fallbackAllowed(family.statusCode())) {
+                    // 409 (model in use) and authorization/runtime errors are authoritative.
+                    throw new TrystInfrastructureException(
+                            modelActionError("unload", family.statusCode(), family.body(), id));
+                }
+                familyError = "family unload HTTP " + family.statusCode() + ": " + family.body();
+            } catch (TrystInfrastructureException e) {
+                throw e;
+            } catch (Exception e) {
+                familyError = "family unload failed: " + messageOf(e);
+            }
+            try {
+                HttpResponse<String> stopped = sendPost("/api/v1/models/stop",
+                        "{\"id\":\"" + escapeJson(id) + "\",\"force\":false}");
+                if (stopped.statusCode() == 200) {
+                    return true;
+                }
+                throw new TrystInfrastructureException(
+                        modelActionError("unload", stopped.statusCode(), stopped.body(), id)
+                                + "\n" + familyError);
+            } catch (TrystInfrastructureException e) {
+                throw e;
+            } catch (Exception e) {
+                throw new TrystInfrastructureException("ENR model unload failed for '" + id
+                        + "': " + messageOf(e) + " (" + familyError + ")", e);
+            }
+        });
     }
 
     @Override
@@ -308,34 +436,59 @@ public class EnrProvider implements AIProvider {
         return true;
     }
 
-    private CompletableFuture<Boolean> postModelAction(String model, String action) {
-        return CompletableFuture.supplyAsync(() -> {
-            if (model == null || model.isBlank()) {
-                throw new TrystInfrastructureException(
-                        "ENR " + action + " requires an explicit model identifier; none was provided.");
-            }
-            try {
-                HttpRequest request = HttpRequest.newBuilder()
-                        .uri(URI.create(endpoint + "/enr/v1/models/" + encodeId(model)
-                                + "/" + action))
-                        .header("Content-Type", "application/json")
-                        .timeout(timeout)
-                        .POST(HttpRequest.BodyPublishers.ofString("{}"))
-                        .build();
-                HttpResponse<String> response = httpClient.send(request,
-                        HttpResponse.BodyHandlers.ofString());
-                if (response.statusCode() == 200) {
-                    return true;
-                }
-                throw new TrystInfrastructureException(
-                        modelActionError(action, response.statusCode(), response.body(), model));
-            } catch (TrystInfrastructureException e) {
-                throw e;
-            } catch (Exception e) {
-                throw new TrystInfrastructureException("ENR model " + action
-                        + " failed for '" + model + "': " + e.getMessage(), e);
-            }
-        });
+    /**
+     * The manager lifecycle surface is a fallback only when the family surface cannot
+     * resolve the identifier (unknown route/model), never for conflicts or auth errors.
+     */
+    private static boolean fallbackAllowed(int statusCode) {
+        return statusCode == 400 || statusCode == 404 || statusCode == 405
+                || statusCode == 501;
+    }
+
+    private String requireModelId(String model, String action) {
+        String id = resolveModelIdentifier(model);
+        if (id == null || id.isBlank()) {
+            throw new TrystInfrastructureException(
+                    "ENR " + action + " requires an explicit model identifier; none was provided.");
+        }
+        return id;
+    }
+
+    private HttpResponse<String> sendGet(String path, int timeoutSeconds)
+            throws java.io.IOException, InterruptedException {
+        HttpRequest request = HttpRequest.newBuilder()
+                .uri(URI.create(endpoint + path))
+                .timeout(Duration.ofSeconds(Math.max(1, timeoutSeconds)))
+                .GET().build();
+        return httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+    }
+
+    private HttpResponse<String> sendPost(String path, String body)
+            throws java.io.IOException, InterruptedException {
+        return sendPost(path, body, timeout);
+    }
+
+    private HttpResponse<String> sendPost(String path, String body, Duration requestTimeout)
+            throws java.io.IOException, InterruptedException {
+        HttpRequest request = HttpRequest.newBuilder()
+                .uri(URI.create(endpoint + path))
+                .header("Content-Type", "application/json")
+                .timeout(requestTimeout == null ? timeout : requestTimeout)
+                .POST(HttpRequest.BodyPublishers.ofString(body))
+                .build();
+        return httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+    }
+
+    private Duration loadTimeout() {
+        return timeout.compareTo(MODEL_LOAD_TIMEOUT) >= 0 ? timeout : MODEL_LOAD_TIMEOUT;
+    }
+
+    private static String messageOf(Throwable error) {
+        if (error == null) {
+            return "unknown error";
+        }
+        return error.getMessage() != null && !error.getMessage().isBlank()
+                ? error.getMessage() : error.getClass().getSimpleName();
     }
 
     private String modelActionError(String action, int statusCode, String body, String model) {

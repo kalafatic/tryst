@@ -92,16 +92,6 @@
                     </compilerArgs>
                 </configuration>
             </plugin>
-            <plugin>
-                <groupId>org.eclipse.tycho</groupId>
-                <artifactId>tycho-extras</artifactId>
-                <version>${tycho.version}</version>
-                <configuration>
-                    <compilerArguments>
-                        <JVMArgs>-Djdk.xml.maxGeneralEntitySizeLimit=2000000 -Djdk.xml.maxEntityCountLimit=2000000</JVMArgs>
-                    </compilerArguments>
-                </configuration>
-            </plugin>
         </plugins>
     </build>
 
