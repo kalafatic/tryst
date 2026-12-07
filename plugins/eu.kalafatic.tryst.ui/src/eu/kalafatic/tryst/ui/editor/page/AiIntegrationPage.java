@@ -1308,10 +1308,39 @@ public class AiIntegrationPage extends AbstractTrystEditorPage {
                                     resolveShell(), diagnostic, service, explainer,
                                     eu.kalafatic.tryst.domain.diagnostics.ResolutionContext.of(
                                             "ai_connectivity_test"),
-                                    () -> verifyResolvedConfiguration());
+                                    () -> verifyResolvedConfiguration(),
+                                    (failureMessage, failureDetails) ->
+                                            rediagnoseAiConnectivity(service, failureMessage,
+                                                    failureDetails));
                     dialog.open();
                     refresh();
                 }));
+    }
+
+    /**
+     * Re-diagnoses the current execution environment after a failed resolution. The
+     * dialog uses this to replace stale proposals with proposals based on the state the
+     * failed attempt actually left behind.
+     */
+    private eu.kalafatic.tryst.domain.diagnostics.Diagnostic rediagnoseAiConnectivity(
+            eu.kalafatic.tryst.domain.diagnostics.DiagnosticService service,
+            String failureMessage, String failureDetails) {
+        AiExecutionResolver resolver = TrystUiServices.getAiExecutionResolver();
+        if (resolver == null) {
+            return null;
+        }
+        AiExecutionResolver.ResolvedExecution current;
+        try {
+            current = resolver.resolve(null, null);
+        } catch (RuntimeException e) {
+            return null;
+        }
+        if (current == null) {
+            return null;
+        }
+        return service.diagnoseAndRecord(buildDiagnosticRequest(current,
+                failureMessage == null ? "" : failureMessage,
+                failureDetails == null ? "" : failureDetails), null);
     }
 
     /**

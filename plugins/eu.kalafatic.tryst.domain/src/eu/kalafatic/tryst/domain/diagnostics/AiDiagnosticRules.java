@@ -471,6 +471,16 @@ public final class AiDiagnosticRules {
                         java.util.Map.of("providerId", request.providerId(),
                                 "modelId", available.modelId())));
             }
+            // A load can succeed while the catalog/loading state seen by the provider is
+            // stale (ENR registers a manager-started catalog model under its artifact
+            // file name). Offer an explicit refresh as a distinct recovery proposal.
+            actions.add(new ResolutionAction("refresh-catalog:" + request.providerId(),
+                    ResolutionActionType.REFRESH_CATALOG,
+                    "Refresh the provider's model catalog",
+                    "Re-discover the provider's models and their current loading state.",
+                    "The proposal list and loading state reflect the provider's current state.",
+                    ResolutionRisk.LOW, "", false,
+                    java.util.Map.of("providerId", request.providerId())));
             return new Diagnostic("AI_MODEL_NOT_LOADED", null,
                     DiagnosticCategory.AI_MODEL, DiagnosticSeverity.ERROR,
                     "The selected model is not loaded",

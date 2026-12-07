@@ -49,6 +49,15 @@ public class EnrProvider implements AIProvider {
      * identifier to the id ENR actually serves.
      */
     private volatile List<String> catalogIds = List.of();
+    /**
+     * Catalog model id → ENR runtime id. ENR's manager starts an installed catalog
+     * model from its artifact file and registers it under the file base name (for an
+     * Ollama-sourced model, the SHA-256 blob name), not under the catalog id. The
+     * runtime id is therefore needed to probe the loaded state, serve chat and unload.
+     */
+    private volatile Map<String, String> runtimeIdsByCatalogId = Map.of();
+    /** Avoids re-requesting the catalog on every loading-state poll when it is unavailable. */
+    private volatile boolean aliasesLoadAttempted;
 
     public EnrProvider() {
         this(PROVIDER_ID, resolveEndpoint(), Duration.ofSeconds(120));
@@ -129,6 +138,7 @@ public class EnrProvider implements AIProvider {
     public CompletableFuture<List<ProviderModelMetadata>> listAvailableModels() {
         return CompletableFuture.supplyAsync(() -> {
             java.util.LinkedHashSet<String> ids = new java.util.LinkedHashSet<>();
+            Map<String, String> runtimeAliases = new java.util.LinkedHashMap<>();
             String familyError = null;
             String catalogError = null;
 
@@ -147,6 +157,7 @@ public class EnrProvider implements AIProvider {
                 HttpResponse<String> catalog = sendGet("/api/v1/catalog/models", 20);
                 if (catalog.statusCode() == 200) {
                     ids.addAll(parseModelIds(catalog.body()));
+                    runtimeAliases.putAll(parseRuntimeAliases(catalog.body()));
                 } else {
                     catalogError = "GET /api/v1/catalog/models -> HTTP " + catalog.statusCode();
                 }
@@ -159,12 +170,24 @@ public class EnrProvider implements AIProvider {
                         "ENR model discovery failed: " + familyError + "; " + catalogError);
             }
 
+            // A runtime id that is only the file-name alias of an installed catalog model
+            // must not be offered as a second, duplicate model in the UI.
+            if (!runtimeAliases.isEmpty()) {
+                java.util.Set<String> aliasIds =
+                        new java.util.HashSet<>(runtimeAliases.values());
+                ids.removeIf(id -> aliasIds.contains(id)
+                        && !runtimeAliases.containsKey(id));
+            }
+
             List<ProviderModelMetadata> models = new ArrayList<>(ids.size());
             for (String id : ids) {
                 models.add(new ProviderModelMetadata(id, 0, "", "standard", "", ""));
             }
-            // Publish the merged namespace for identifier resolution.
+            // Publish the merged namespace for identifier resolution and the
+            // catalog→runtime mapping for state/chat/unload.
             this.catalogIds = List.copyOf(ids);
+            this.runtimeIdsByCatalogId = Map.copyOf(runtimeAliases);
+            this.aliasesLoadAttempted = true;
             if (models.isEmpty()) {
                 TrystLog.warn(EnrProvider.class,
                         "ENR reports no models (runtime and installed catalog are both empty)"
@@ -179,13 +202,46 @@ public class EnrProvider implements AIProvider {
      * family list and the manager catalog expose the model identifier as {@code id}.
      */
     private static List<String> parseModelIds(String body) {
-        List<String> ids = new ArrayList<>();
-        if (body == null) {
-            return ids;
+        return parseStringValues(body, "id");
+    }
+
+    /**
+     * Pairs each catalog entry's {@code id} with its {@code file_name}. ENR's manager
+     * registers a started model under the artifact file base name, so this mapping is
+     * what makes an installed catalog model's runtime state and chat addressable.
+     * Returns an empty map when the payload shape is not the expected one-to-one list.
+     */
+    private static Map<String, String> parseRuntimeAliases(String body) {
+        List<String> ids = parseStringValues(body, "id");
+        List<String> files = parseStringValues(body, "file_name");
+        if (ids.isEmpty() || ids.size() != files.size()) {
+            return Map.of();
         }
+        Map<String, String> aliases = new java.util.LinkedHashMap<>();
+        for (int i = 0; i < ids.size(); i++) {
+            String id = ids.get(i) == null ? "" : ids.get(i).trim();
+            String file = files.get(i) == null ? "" : files.get(i).trim();
+            if (id.isEmpty() || file.isEmpty()) {
+                continue;
+            }
+            String runtimeId = stripExtension(file);
+            if (!runtimeId.isEmpty() && !runtimeId.equals(id)) {
+                aliases.put(id, runtimeId);
+            }
+        }
+        return aliases;
+    }
+
+    /** Extracts the ordered string values of one field from a JSON payload. */
+    private static List<String> parseStringValues(String body, String field) {
+        List<String> values = new ArrayList<>();
+        if (body == null) {
+            return values;
+        }
+        String key = "\"" + field + "\"";
         int index = 0;
-        while ((index = body.indexOf("\"id\"", index)) >= 0) {
-            int colon = body.indexOf(':', index + 4);
+        while ((index = body.indexOf(key, index)) >= 0) {
+            int colon = body.indexOf(':', index + key.length());
             if (colon < 0) {
                 break;
             }
@@ -197,13 +253,18 @@ public class EnrProvider implements AIProvider {
             if (endQuote < 0) {
                 break;
             }
-            String id = body.substring(startQuote + 1, endQuote);
-            if (!id.isBlank()) {
-                ids.add(id);
+            String value = body.substring(startQuote + 1, endQuote);
+            if (!value.isBlank()) {
+                values.add(value);
             }
             index = endQuote + 1;
         }
-        return ids;
+        return values;
+    }
+
+    private static String stripExtension(String fileName) {
+        int dot = fileName.lastIndexOf('.');
+        return dot > 0 ? fileName.substring(0, dot) : fileName;
     }
 
     /**
@@ -266,10 +327,48 @@ public class EnrProvider implements AIProvider {
         return model;
     }
 
+    /**
+     * Lazily loads the catalog→runtime mapping when discovery has not populated it yet.
+     * Safe to call from the async state probe; failures fall back to the catalog id.
+     */
+    private void ensureRuntimeAliasesLoaded() {
+        if (!runtimeIdsByCatalogId.isEmpty() || aliasesLoadAttempted) {
+            return;
+        }
+        aliasesLoadAttempted = true;
+        try {
+            HttpResponse<String> catalog = sendGet("/api/v1/catalog/models", 10);
+            if (catalog.statusCode() == 200) {
+                runtimeIdsByCatalogId = Map.copyOf(parseRuntimeAliases(catalog.body()));
+            }
+        } catch (Exception e) {
+            TrystLog.warn(EnrProvider.class, "ENR catalog alias lookup failed: "
+                    + e.getMessage());
+        }
+    }
+
+    /**
+     * Maps a resolved catalog id to the id ENR's runtime registered for the started
+     * artifact. Local/file models keep their id (file base == id); installed Ollama
+     * models map to their SHA-256 blob base name.
+     */
+    private String runtimeIdFor(String model) {
+        if (model == null || model.isBlank()) {
+            return model;
+        }
+        String runtimeId = runtimeIdsByCatalogId.get(model.trim());
+        return runtimeId == null || runtimeId.isBlank() ? model : runtimeId;
+    }
+
+    /** Requested id → catalog id → ENR runtime id (used by chat and streaming). */
+    private String runtimeModelIdentifier(String requestedModel) {
+        return runtimeIdFor(resolveModelIdentifier(requestedModel));
+    }
+
     @Override
     public CompletableFuture<InferenceResponse> generateResponse(InferenceRequest request) {
         return CompletableFuture.supplyAsync(() -> {
-            String model = resolveModelIdentifier(request.model());
+            String model = runtimeModelIdentifier(request.model());
             try {
                 String payload = buildChatPayload(request, model);
                 HttpRequest httpRequest = HttpRequest.newBuilder()
@@ -312,29 +411,54 @@ public class EnrProvider implements AIProvider {
             if (model == null || model.isBlank()) {
                 return ModelLoadingState.UNKNOWN;
             }
-            try {
-                HttpRequest request = HttpRequest.newBuilder()
-                        .uri(URI.create(endpoint + "/enr/v1/models/" + encodeId(model)))
-                        .timeout(Duration.ofSeconds(15))
-                        .GET().build();
-                HttpResponse<String> response = httpClient.send(request,
-                        HttpResponse.BodyHandlers.ofString());
-                if (response.statusCode() == 200) {
+            // Ensure the catalog→runtime mapping is available even if discovery has not
+            // run in this provider instance yet (state checks precede the full refresh in
+            // some UI paths).
+            ensureRuntimeAliasesLoaded();
+            ModelLoadingState primary = probeModelLoadingState(model);
+            if (primary == ModelLoadingState.LOADED) {
+                return ModelLoadingState.LOADED;
+            }
+            // An installed catalog model is started under its artifact file base name
+            // (Ollama blob or local file), so the catalog id itself stays 404 in ENR's
+            // runtime map. Probe the mapped runtime id before concluding NOT_LOADED.
+            String runtimeId = runtimeIdFor(model);
+            if (!runtimeId.equals(model)) {
+                ModelLoadingState aliasState = probeModelLoadingState(runtimeId);
+                if (aliasState == ModelLoadingState.LOADED) {
                     return ModelLoadingState.LOADED;
                 }
-                if (response.statusCode() == 404) {
-                    return ModelLoadingState.NOT_LOADED;
+                if (primary == ModelLoadingState.UNKNOWN) {
+                    return aliasState;
                 }
-                TrystLog.warn(EnrProvider.class,
-                        "ENR model state probe returned HTTP " + response.statusCode()
-                                + " for model " + model);
-                return ModelLoadingState.UNKNOWN;
-            } catch (Exception e) {
-                TrystLog.warn(EnrProvider.class,
-                        "ENR model state probe failed for model " + model + ": " + e.getMessage());
-                return ModelLoadingState.UNKNOWN;
             }
+            return primary;
         });
+    }
+
+    private ModelLoadingState probeModelLoadingState(String model) {
+        try {
+            HttpRequest request = HttpRequest.newBuilder()
+                    .uri(URI.create(endpoint + "/enr/v1/models/" + encodeId(model)))
+                    .timeout(Duration.ofSeconds(15))
+                    .GET().build();
+            HttpResponse<String> response = httpClient.send(request,
+                    HttpResponse.BodyHandlers.ofString());
+            if (response.statusCode() == 200) {
+                return ModelLoadingState.LOADED;
+            }
+            if (response.statusCode() == 404) {
+                return ModelLoadingState.NOT_LOADED;
+            }
+            TrystLog.warn(EnrProvider.class,
+                    "ENR model state probe returned HTTP " + response.statusCode()
+                            + " for model " + model);
+            return ModelLoadingState.UNKNOWN;
+        } catch (Exception e) {
+            TrystLog.warn(EnrProvider.class,
+                    "ENR model state probe failed for model " + model + ": " + e.getMessage());
+            return ModelLoadingState.UNKNOWN;
+        }
     }
 
     /**
@@ -395,40 +519,63 @@ public class EnrProvider implements AIProvider {
     public CompletableFuture<Boolean> unloadModel(String model) {
         return CompletableFuture.supplyAsync(() -> {
             String id = requireModelId(model, "unload");
-            String familyError;
-            try {
-                HttpResponse<String> family = sendPost(
-                        "/enr/v1/models/" + encodeId(id) + "/unload", "{}");
-                if (family.statusCode() == 200) {
-                    return true;
+            // ENR registers a manager-started catalog model under its artifact file
+            // base name; a family-loaded file model is registered under its id. Try
+            // both identities so either lifecycle path can be released.
+            List<String> candidates = distinctIds(runtimeIdFor(id), id);
+            List<String> errors = new ArrayList<>();
+            for (String candidate : candidates) {
+                try {
+                    HttpResponse<String> family = sendPost(
+                            "/enr/v1/models/" + encodeId(candidate) + "/unload", "{}");
+                    if (family.statusCode() == 200) {
+                        return true;
+                    }
+                    if (!fallbackAllowed(family.statusCode())) {
+                        // 409 (model in use) and authorization/runtime errors are
+                        // authoritative.
+                        throw new TrystInfrastructureException(
+                                modelActionError("unload", family.statusCode(),
+                                        family.body(), candidate));
+                    }
+                    errors.add("family unload " + candidate + " HTTP "
+                            + family.statusCode() + ": " + family.body());
+                } catch (TrystInfrastructureException e) {
+                    throw e;
+                } catch (Exception e) {
+                    errors.add("family unload " + candidate + " failed: "
+                            + messageOf(e));
                 }
-                if (!fallbackAllowed(family.statusCode())) {
-                    // 409 (model in use) and authorization/runtime errors are authoritative.
-                    throw new TrystInfrastructureException(
-                            modelActionError("unload", family.statusCode(), family.body(), id));
-                }
-                familyError = "family unload HTTP " + family.statusCode() + ": " + family.body();
-            } catch (TrystInfrastructureException e) {
-                throw e;
-            } catch (Exception e) {
-                familyError = "family unload failed: " + messageOf(e);
             }
-            try {
-                HttpResponse<String> stopped = sendPost("/api/v1/models/stop",
-                        "{\"id\":\"" + escapeJson(id) + "\",\"force\":false}");
-                if (stopped.statusCode() == 200) {
-                    return true;
+            for (String candidate : candidates) {
+                try {
+                    HttpResponse<String> stopped = sendPost("/api/v1/models/stop",
+                            "{\"id\":\"" + escapeJson(candidate)
+                                    + "\",\"force\":false}");
+                    if (stopped.statusCode() == 200) {
+                        return true;
+                    }
+                    errors.add("manager stop " + candidate + " HTTP "
+                            + stopped.statusCode() + ": " + stopped.body());
+                } catch (Exception e) {
+                    errors.add("manager stop " + candidate + " failed: "
+                            + messageOf(e));
                 }
-                throw new TrystInfrastructureException(
-                        modelActionError("unload", stopped.statusCode(), stopped.body(), id)
-                                + "\n" + familyError);
-            } catch (TrystInfrastructureException e) {
-                throw e;
-            } catch (Exception e) {
-                throw new TrystInfrastructureException("ENR model unload failed for '" + id
-                        + "': " + messageOf(e) + " (" + familyError + ")", e);
             }
+            throw new TrystInfrastructureException("ENR model unload failed for '" + id
+                    + "': " + String.join("; ", errors));
         });
+    }
+
+    /** Ordered, de-duplicated candidate ids (runtime alias first, catalog id second). */
+    private static List<String> distinctIds(String first, String second) {
+        List<String> ids = new ArrayList<>(2);
+        for (String candidate : new String[]{first, second}) {
+            if (candidate != null && !candidate.isBlank() && !ids.contains(candidate)) {
+                ids.add(candidate);
+            }
+        }
+        return ids;
     }
 
     @Override
@@ -510,8 +657,9 @@ public class EnrProvider implements AIProvider {
 
     @Override
     public CompletableFuture<Void> streamResponse(InferenceRequest request,
-            Consumer<String> chunkConsumer) {        return CompletableFuture.runAsync(() -> {
-            String model = resolveModelIdentifier(request.model());
+            Consumer<String> chunkConsumer) {
+        return CompletableFuture.runAsync(() -> {
+            String model = runtimeModelIdentifier(request.model());
             try {
                 String payload = buildChatPayload(request, model);
                 HttpRequest httpRequest = HttpRequest.newBuilder()

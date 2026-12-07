@@ -40,6 +40,12 @@ class EnrProviderTest {
     private volatile int stopStatus = 200;
     private volatile String lastStartPayload = "";
     private volatile String lastStopPayload = "";
+    /** Runtime id registered by a successful manager start (catalog alias case). */
+    private volatile String managerStartRuntimeId = "";
+    /** Runtime id currently registered by the stub runtime. */
+    private volatile String loadedRuntimeId = "";
+    /** Forces the family load surface to reject a model so the manager fallback runs. */
+    private volatile boolean familyLoadRejects;
 
     @BeforeEach
     void setUp() throws Exception {
@@ -53,6 +59,10 @@ class EnrProviderTest {
         stubServer.createContext("/api/v1/models/start", exchange -> {
             lastStartPayload = new String(exchange.getRequestBody().readAllBytes(),
                     StandardCharsets.UTF_8);
+            if (startStatus == 200 && !managerStartRuntimeId.isBlank()) {
+                loadedRuntimeId = managerStartRuntimeId;
+                loaded = true;
+            }
             respond(exchange, startStatus, startStatus == 200
                     ? "{\"model\":{\"id\":\"started\",\"loaded\":true}}"
                     : "{\"error\":{\"code\":\"START_FAILED\",\"message\":\"cannot start\"}}");
@@ -117,12 +127,13 @@ class EnrProviderTest {
                 action = id.substring(slash + 1);
             }
             if ("load".equals(action)) {
-                if ("catalog-only".equals(model) || "missing".equals(model)) {
+                if (familyLoadRejects || "catalog-only".equals(model) || "missing".equals(model)) {
                     respond(exchange, 404,
                             "{\"code\":\"NOT_FOUND\",\"message\":\"Model not found: " + model + "\"}");
                     return;
                 }
                 loaded = true;
+                loadedRuntimeId = model;
                 respond(exchange, 200, "{\"model\":\"" + model + "\",\"success\":true,\"state\":\"ready\"}");
                 return;
             }
@@ -140,12 +151,17 @@ class EnrProviderTest {
                     return;
                 }
                 loaded = false;
+                if (model.equals(loadedRuntimeId)) {
+                    loadedRuntimeId = "";
+                }
                 respond(exchange, 200, "{\"model\":\"" + model + "\",\"success\":true}");
                 return;
             }
-            if (loaded && "evo".equals(model)) {
+            if ((!loadedRuntimeId.isBlank() && loadedRuntimeId.equals(model))
+                    || (loaded && "evo".equals(model))) {
                 respond(exchange, 200,
-                        "{\"id\":\"evo\",\"name\":\"evo\",\"state\":\"ready\",\"loaded\":true}");
+                        "{\"id\":\"" + model + "\",\"name\":\"" + model
+                                + "\",\"state\":\"ready\",\"loaded\":true}");
             } else {
                 respond(exchange, 404,
                         "{\"code\":\"NOT_FOUND\",\"message\":\"Model not loaded: " + model + "\"}");
@@ -338,6 +354,61 @@ class EnrProviderTest {
             assertTrue(cause.getMessage().contains("not-loaded"),
                     "the rejected model must be named: " + cause.getMessage());
         }
+    }
+
+    @Test
+    void catalogModelIsAddressableByItsEnrRuntimeId() throws Exception {
+        // ENR registers a manager-started installed catalog model under its artifact
+        // file base name (Ollama blob), not under the catalog id. TRYST must map the
+        // catalog id to the runtime id for state, chat and unload.
+        familyModelsJson = "[]";
+        catalogModelsJson = "{\"models\":["
+                + "{\"id\":\"Qwen-Qwen3-14B-GGUF:Q4_K_M\","
+                + "\"file_name\":\"sha256-abc.gguf\"}]}";
+        managerStartRuntimeId = "sha256-abc";
+        familyLoadRejects = true;
+
+        EnrProvider provider = provider();
+        provider.listAvailableModels().get(10, TimeUnit.SECONDS);
+
+        assertEquals(AIProvider.ModelLoadingState.NOT_LOADED,
+                provider.modelLoadingState("Qwen-Qwen3-14B-GGUF:Q4_K_M")
+                        .get(10, TimeUnit.SECONDS),
+                "the catalog model is not loaded before the start");
+        assertTrue(provider.loadModel("Qwen-Qwen3-14B-GGUF:Q4_K_M")
+                        .get(15, TimeUnit.SECONDS),
+                "the manager start must load the installed catalog model");
+        assertEquals(AIProvider.ModelLoadingState.LOADED,
+                provider.modelLoadingState("Qwen-Qwen3-14B-GGUF:Q4_K_M")
+                        .get(10, TimeUnit.SECONDS),
+                "the loaded state must be found through the runtime file alias");
+        AIProvider.InferenceResponse response = provider.generateResponse(
+                new AIProvider.InferenceRequest("Qwen-Qwen3-14B-GGUF:Q4_K_M",
+                        List.of(AIProvider.ChatMessage.user("hello"))))
+                .get(10, TimeUnit.SECONDS);
+        assertEquals("enr answer for sha256-abc", response.content(),
+                "chat must address the runtime id ENR registered");
+        assertTrue(provider.unloadModel("Qwen-Qwen3-14B-GGUF:Q4_K_M")
+                        .get(15, TimeUnit.SECONDS),
+                "unload must release the runtime alias");
+        assertEquals(AIProvider.ModelLoadingState.NOT_LOADED,
+                provider.modelLoadingState("Qwen-Qwen3-14B-GGUF:Q4_K_M")
+                        .get(10, TimeUnit.SECONDS));
+    }
+
+    @Test
+    void loadedRuntimeAliasIsHiddenFromTheModelList() throws Exception {
+        familyModelsJson = "[{\"id\":\"sha256-abc\",\"name\":\"sha256-abc\"}]";
+        catalogModelsJson = "{\"models\":["
+                + "{\"id\":\"Qwen-Qwen3-14B-GGUF:Q4_K_M\","
+                + "\"file_name\":\"sha256-abc.gguf\"}]}";
+
+        List<String> ids = provider().listAvailableModels().get(10, TimeUnit.SECONDS)
+                .stream().map(AIProvider.ProviderModelMetadata::name).toList();
+        assertTrue(ids.contains("Qwen-Qwen3-14B-GGUF:Q4_K_M"),
+                "the installed catalog id must be offered: " + ids);
+        assertFalse(ids.contains("sha256-abc"),
+                "the artifact-alias id must not duplicate the model in the UI: " + ids);
     }
 
     @Test

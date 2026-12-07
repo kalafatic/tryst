@@ -41,7 +41,9 @@ import java.util.concurrent.CompletableFuture;
  * with confidence, evidence, recommended and alternative solutions — and lets the user
  * apply an approved solution directly. Applying a solution never happens silently: actions
  * that change configuration require explicit confirmation, are executed through the
- * {@link DiagnosticService}, and the failed operation is re-run to prove the outcome.</p>
+ * {@link DiagnosticService}, and the failed operation is re-run to prove the outcome. A
+ * visible banner reports applying/verifying/success/error, and a failed resolution triggers
+ * a fresh diagnosis whose updated proposals replace the stale ones.</p>
  *
  * <p>The dialog also hosts the optional AI explanation layer and a follow-up conversation
  * that keeps the diagnostic context and the action history available.</p>
@@ -51,6 +53,12 @@ public class AiDiagnosticDialog extends Dialog {
     /** Re-runs the failed operation to verify a resolution. */
     public interface Verification {
         VerificationOutcome verify();
+    }
+
+    /** Produces a fresh diagnosis (and therefore fresh proposals) after a failure. */
+    @FunctionalInterface
+    public interface Rediagnosis {
+        Diagnostic rediagnose(String failureMessage, String failureDetails);
     }
 
     /** Result of the post-action verification. */
@@ -69,15 +77,23 @@ public class AiDiagnosticDialog extends Dialog {
         }
     }
 
-    private final Diagnostic diagnostic;
     private final DiagnosticService diagnosticService;
     private final AiDiagnosticExplainer explainer;
     private final ResolutionContext context;
     private final Verification verification;
+    private final Rediagnosis rediagnosis;
 
     private final List<Button> actionButtons = new ArrayList<>();
     private final List<ResolutionAction> actions = new ArrayList<>();
     private final List<String> conversation = new ArrayList<>();
+
+    private Diagnostic diagnostic;
+    private Group solutionsGroup;
+    private Label statusBanner;
+    private DiagnosticStatus currentStatus = DiagnosticStatus.DETECTED;
+    private String currentNote = "";
+    private String currentVerificationText = "";
+    private String lastFailureMessage = "";
 
     private Label stateLabel;
     private Label verificationLabel;
@@ -95,6 +111,12 @@ public class AiDiagnosticDialog extends Dialog {
     public AiDiagnosticDialog(Shell parent, Diagnostic diagnostic,
             DiagnosticService diagnosticService, AiDiagnosticExplainer explainer,
             ResolutionContext context, Verification verification) {
+        this(parent, diagnostic, diagnosticService, explainer, context, verification, null);
+    }
+
+    public AiDiagnosticDialog(Shell parent, Diagnostic diagnostic,
+            DiagnosticService diagnosticService, AiDiagnosticExplainer explainer,
+            ResolutionContext context, Verification verification, Rediagnosis rediagnosis) {
         super(parent);
         setShellStyle(getShellStyle() | SWT.RESIZE);
         this.diagnostic = diagnostic;
@@ -102,6 +124,7 @@ public class AiDiagnosticDialog extends Dialog {
         this.explainer = explainer;
         this.context = context == null ? ResolutionContext.of("diagnostic") : context;
         this.verification = verification;
+        this.rediagnosis = rediagnosis;
         this.actions.addAll(diagnostic != null ? diagnostic.actions() : List.of());
     }
 
@@ -133,8 +156,16 @@ public class AiDiagnosticDialog extends Dialog {
             return area;
         }
 
-        // Scrollable diagnosis body. The next/previous action bar stays outside the
-        // scroller so the primary controls remain reachable regardless of content length.
+        // Always-visible state/feedback banner: the outcome of Apply must not be hidden
+        // inside the scrollable body.
+        statusBanner = new Label(area, SWT.WRAP);
+        statusBanner.setLayoutData(new GridData(SWT.FILL, SWT.TOP, true, false));
+        statusBanner.setFont(org.eclipse.jface.resource.JFaceResources.getFontRegistry()
+                .getBold(org.eclipse.jface.resource.JFaceResources.DEFAULT_FONT));
+        updateBanner();
+
+        // Scrollable diagnosis body. The action bar stays outside the scroller so the
+        // primary controls remain reachable regardless of content length.
         scrolled = new org.eclipse.swt.custom.ScrolledComposite(area, SWT.V_SCROLL);
         scrolled.setLayoutData(new GridData(SWT.FILL, SWT.FILL, true, true));
         scrolled.setExpandHorizontal(true);
@@ -142,10 +173,32 @@ public class AiDiagnosticDialog extends Dialog {
         scrolled.setShowFocusedControl(true);
         scrolled.setAlwaysShowScrollBars(false);
 
-        Composite content = new Composite(scrolled, SWT.NONE);
-        content.setLayout(new GridLayout(1, false));
-        contentComposite = content;
-        Composite body = content;
+        contentComposite = new Composite(scrolled, SWT.NONE);
+        contentComposite.setLayout(new GridLayout(1, false));
+        buildBody();
+
+        scrolled.setContent(contentComposite);
+        contentComposite.setSize(contentComposite.computeSize(CONTENT_WIDTH, SWT.DEFAULT));
+        scrolled.setMinSize(contentComposite.getSize());
+        scrolled.addListener(SWT.Resize, e -> resizeContent());
+
+        return area;
+    }
+
+    /**
+     * (Re)builds the diagnosis body from the current {@link #diagnostic}. Called once on
+     * open and again after a failed resolution has produced an updated diagnosis, so the
+     * refreshed evidence and proposals replace the stale ones.
+     */
+    private void buildBody() {
+        if (contentComposite == null || contentComposite.isDisposed()) {
+            return;
+        }
+        for (Control child : contentComposite.getChildren()) {
+            child.dispose();
+        }
+        actionButtons.clear();
+        Composite body = contentComposite;
 
         // Title + severity
         Label title = new Label(body, SWT.WRAP);
@@ -186,21 +239,71 @@ public class AiDiagnosticDialog extends Dialog {
 
         // Verification state
         stateLabel = new Label(body, SWT.WRAP);
-        stateLabel.setText(stateText(DiagnosticStatus.DETECTED, null));
+        stateLabel.setText(stateText(currentStatus, currentNote));
         stateLabel.setLayoutData(new GridData(SWT.FILL, SWT.TOP, true, false));
         verificationLabel = new Label(body, SWT.WRAP);
-        verificationLabel.setText("");
+        verificationLabel.setText(currentVerificationText);
+        verificationLabel.setForeground(severityColor(body.getDisplay(),
+                currentStatus == DiagnosticStatus.RESOLVED));
         verificationLabel.setLayoutData(new GridData(SWT.FILL, SWT.TOP, true, false));
 
         createTechnicalDetailsSection(body);
         createConversationSection(body);
+        if (!conversation.isEmpty() && conversationArea != null
+                && !conversationArea.isDisposed()) {
+            conversationArea.setText(String.join("\n", conversation));
+            conversationArea.setTopIndex(conversation.size());
+        }
 
-        scrolled.setContent(content);
-        content.setSize(content.computeSize(CONTENT_WIDTH, SWT.DEFAULT));
-        scrolled.setMinSize(content.getSize());
-        scrolled.addListener(SWT.Resize, e -> resizeContent());
+        contentComposite.setSize(contentComposite.computeSize(CONTENT_WIDTH, SWT.DEFAULT));
+        if (scrolled != null && !scrolled.isDisposed()) {
+            scrolled.setMinSize(contentComposite.getSize());
+        }
+    }
 
-        return area;
+    /** Updates the always-visible state banner to the current status and note. */
+    private void updateBanner() {
+        if (statusBanner == null || statusBanner.isDisposed()) {
+            return;
+        }
+        String prefix;
+        int color;
+        switch (currentStatus) {
+            case APPLYING -> {
+                prefix = "Applying the selected solution…";
+                color = SWT.COLOR_DARK_BLUE;
+            }
+            case VERIFYING -> {
+                prefix = "Verifying the solution…";
+                color = SWT.COLOR_DARK_BLUE;
+            }
+            case RESOLVED -> {
+                prefix = "SUCCESS — ";
+                color = SWT.COLOR_DARK_GREEN;
+            }
+            case UNRESOLVED -> {
+                prefix = "ERROR — ";
+                color = SWT.COLOR_DARK_RED;
+            }
+            case AWAITING_APPROVAL -> {
+                prefix = "Waiting for approval — ";
+                color = SWT.COLOR_DARK_YELLOW;
+            }
+            case NO_LONGER_PRESENT -> {
+                prefix = "No longer present — ";
+                color = SWT.COLOR_DARK_GREEN;
+            }
+            default -> {
+                prefix = "Problem detected — ";
+                color = SWT.COLOR_WIDGET_FOREGROUND;
+            }
+        }
+        String note = currentNote == null ? "" : currentNote.trim();
+        statusBanner.setText(prefix + note);
+        statusBanner.setForeground(statusBanner.getDisplay().getSystemColor(color));
+        if (statusBanner.getParent() != null) {
+            statusBanner.getParent().layout(true, true);
+        }
     }
 
     /**
@@ -225,15 +328,28 @@ public class AiDiagnosticDialog extends Dialog {
     // ------------------------------------------------------------------
 
     private void createSolutionsSection(Composite parent) {
-        Group group = createGroup(parent, "Solutions");
+        solutionsGroup = createGroup(parent, "Solutions");
+        populateSolutions();
+    }
+
+    /** Fills the solutions group from {@link #actions}; safe to call again on refresh. */
+    private void populateSolutions() {
+        if (solutionsGroup == null || solutionsGroup.isDisposed()) {
+            return;
+        }
+        for (Control child : solutionsGroup.getChildren()) {
+            child.dispose();
+        }
+        actionButtons.clear();
         if (actions.isEmpty()) {
-            createWrappedLabel(group, "No automated resolution is available. "
+            createWrappedLabel(solutionsGroup, "No automated resolution is available. "
                     + "Review the technical details to correct the configuration manually.", false);
+            solutionsGroup.layout(true, true);
             return;
         }
         String recommended = diagnostic.recommendedActionId();
         for (ResolutionAction action : actions) {
-            Button button = new Button(group, SWT.RADIO);
+            Button button = new Button(solutionsGroup, SWT.RADIO);
             StringBuilder label = new StringBuilder(action.title());
             if (action.id().equals(recommended)) {
                 label.append("   (recommended)");
@@ -248,8 +364,9 @@ public class AiDiagnosticDialog extends Dialog {
             }
             String detail = action.description()
                     + (action.expectedEffect().isBlank() ? "" : "\nExpected effect: " + action.expectedEffect());
-            createWrappedLabel(group, detail, false);
+            createWrappedLabel(solutionsGroup, detail, false);
         }
+        solutionsGroup.layout(true, true);
     }
 
     private void createTechnicalDetailsSection(Composite parent) {
@@ -339,24 +456,36 @@ public class AiDiagnosticDialog extends Dialog {
                 ? ResolutionResult.failure("The diagnostic service is unavailable.", "")
                 : diagnosticService.execute(action, context))
                 .whenComplete((result, error) -> Display.getDefault().asyncExec(() -> {
+                    if (getShell() == null || getShell().isDisposed()) {
+                        return;
+                    }
                     if (error != null) {
-                        setState(DiagnosticStatus.UNRESOLVED,
-                                "The solution failed: " + error.getMessage());
-                        resolveStatus(DiagnosticStatus.UNRESOLVED, error.getMessage());
+                        String message = "The solution failed: " + error.getMessage();
+                        lastFailureMessage = message;
+                        setState(DiagnosticStatus.UNRESOLVED, message);
+                        appendConversation(message);
+                        resolveStatus(DiagnosticStatus.UNRESOLVED, message);
                         setButtonsEnabled(true);
+                        refreshProposals(message, error.toString());
                         return;
                     }
                     if (result == null || !result.success()) {
-                        setState(DiagnosticStatus.UNRESOLVED,
-                                "The solution failed: "
-                                        + (result == null ? "no result" : result.message()));
-                        resolveStatus(DiagnosticStatus.UNRESOLVED,
-                                result == null ? "no result" : result.message());
+                        String message = "The solution failed: "
+                                + (result == null ? "no result" : result.message());
+                        lastFailureMessage = message;
+                        setState(DiagnosticStatus.UNRESOLVED, message);
+                        appendConversation(message + (result != null
+                                && !result.details().isBlank() ? " — " + result.details() : ""));
+                        resolveStatus(DiagnosticStatus.UNRESOLVED, message);
                         setButtonsEnabled(true);
+                        refreshProposals(message,
+                                result == null ? "" : result.details());
                         return;
                     }
                     if (!result.performed()) {
                         setState(DiagnosticStatus.DETECTED, result.message());
+                        appendConversation("Action: " + action.title() + " — "
+                                + result.message());
                         setButtonsEnabled(true);
                         if (action.type() == ResolutionActionType.RETRY_OPERATION) {
                             // A retry has no state of its own: re-running the failed operation
@@ -379,14 +508,15 @@ public class AiDiagnosticDialog extends Dialog {
         resolveStatus(DiagnosticStatus.VERIFYING, "Verifying the resolution");
         CompletableFuture.supplyAsync(verification::verify)
                 .whenComplete((outcome, error) -> Display.getDefault().asyncExec(() -> {
+                    if (getShell() == null || getShell().isDisposed()) {
+                        return;
+                    }
                     if (error != null) {
                         showVerification(VerificationOutcome.failure(
                                 "Verification failed: " + error.getMessage(), ""));
-                        setButtonsEnabled(true);
                         return;
                     }
                     showVerification(outcome);
-                    setButtonsEnabled(true);
                 }));
     }
 
@@ -394,10 +524,14 @@ public class AiDiagnosticDialog extends Dialog {
         if (outcome == null) {
             outcome = VerificationOutcome.failure("Verification produced no result.", "");
         }
-        verificationLabel.setForeground(severityColor(getShell().getDisplay(),
-                outcome.success()));
-        verificationLabel.setText("Verification: " + (outcome.success() ? "RESOLVED" : "NOT RESOLVED")
-                + " — " + outcome.message());
+        currentVerificationText = "Verification: "
+                + (outcome.success() ? "RESOLVED" : "NOT RESOLVED")
+                + " — " + outcome.message();
+        if (verificationLabel != null && !verificationLabel.isDisposed()) {
+            verificationLabel.setForeground(severityColor(getShell().getDisplay(),
+                    outcome.success()));
+            verificationLabel.setText(currentVerificationText);
+        }
         setState(outcome.success() ? DiagnosticStatus.RESOLVED : DiagnosticStatus.UNRESOLVED,
                 outcome.message());
         resolveStatus(outcome.success() ? DiagnosticStatus.RESOLVED : DiagnosticStatus.UNRESOLVED,
@@ -406,6 +540,86 @@ public class AiDiagnosticDialog extends Dialog {
                 + " — " + outcome.message());
         getShell().layout(true, true);
         resizeContent();
+        if (!outcome.success()) {
+            lastFailureMessage = outcome.message();
+            if (rediagnosis != null) {
+                refreshProposals(outcome.message(), outcome.details());
+                return;
+            }
+        }
+        setButtonsEnabled(true);
+    }
+
+    /**
+     * Re-diagnoses after a failed resolution and replaces the proposals with the new
+     * ones. The failure stays visible in the banner; the user is never left with a
+     * silent "nothing happened" state.
+     */
+    private void refreshProposals(String failureMessage, String failureDetails) {
+        if (rediagnosis == null) {
+            return;
+        }
+        lastFailureMessage = failureMessage == null ? "" : failureMessage;
+        appendConversation("Re-diagnosing to produce updated proposals…");
+        setButtonsEnabled(false);
+        if (statusBanner != null && !statusBanner.isDisposed()) {
+            statusBanner.setText("ERROR — " + lastFailureMessage
+                    + " · Re-diagnosing for updated proposals…");
+            statusBanner.setForeground(statusBanner.getDisplay()
+                    .getSystemColor(SWT.COLOR_DARK_BLUE));
+            statusBanner.getParent().layout(true, true);
+        }
+        CompletableFuture.supplyAsync(() -> {
+            try {
+                return rediagnosis.rediagnose(failureMessage, failureDetails);
+            } catch (RuntimeException e) {
+                return null;
+            }
+        }).whenComplete((updated, error) -> Display.getDefault().asyncExec(() -> {
+            if (getShell() == null || getShell().isDisposed()) {
+                return;
+            }
+            if (updated == null) {
+                appendConversation("No updated diagnosis was produced; the current "
+                        + "proposals remain available.");
+                setButtonsEnabled(true);
+                return;
+            }
+            applyRefreshedDiagnostic(updated);
+        }));
+    }
+
+    /** Applies a fresh diagnosis and rebuilds the body and proposal list. */
+    private void applyRefreshedDiagnostic(Diagnostic updated) {
+        this.diagnostic = updated;
+        this.actions.clear();
+        this.actions.addAll(updated.actions());
+        if (getShell() != null && !getShell().isDisposed()) {
+            getShell().setText("Diagnostic — " + updated.title());
+        }
+        buildBody();
+        String suffix = updated.actions().isEmpty()
+                ? " No automated resolution was produced; review the updated diagnosis."
+                : " " + updated.actions().size() + " updated proposal(s) are available.";
+        if (statusBanner != null && !statusBanner.isDisposed()) {
+            statusBanner.setText("ERROR — "
+                    + (lastFailureMessage.isBlank()
+                            ? "the selected solution did not work." : lastFailureMessage)
+                    + suffix);
+            statusBanner.setForeground(getShell().getDisplay()
+                    .getSystemColor(SWT.COLOR_DARK_RED));
+        }
+        setButtonsEnabled(true);
+        appendConversation("Updated diagnosis: " + updated.title() + " — "
+                + updated.actions().size() + " proposal(s).");
+        if (technicalArea != null && !technicalArea.isDisposed()) {
+            technicalArea.setText(technicalDetails());
+        }
+        getShell().layout(true, true);
+        resizeContent();
+        if (scrolled != null && !scrolled.isDisposed()) {
+            scrolled.setOrigin(0, 0);
+        }
     }
 
     private void askAi(String question) {
@@ -433,8 +647,15 @@ public class AiDiagnosticDialog extends Dialog {
     }
 
     private void setState(DiagnosticStatus status, String note) {
-        stateLabel.setText(stateText(status, note));
-        getShell().layout(true, true);
+        currentStatus = status;
+        currentNote = note == null ? "" : note;
+        if (stateLabel != null && !stateLabel.isDisposed()) {
+            stateLabel.setText(stateText(currentStatus, currentNote));
+        }
+        updateBanner();
+        if (getShell() != null && !getShell().isDisposed()) {
+            getShell().layout(true, true);
+        }
         resizeContent();
     }
 
