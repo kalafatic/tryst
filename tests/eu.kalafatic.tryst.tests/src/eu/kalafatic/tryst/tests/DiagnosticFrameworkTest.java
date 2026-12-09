@@ -20,6 +20,7 @@ import eu.kalafatic.tryst.domain.diagnostics.DiagnosticService;
 import eu.kalafatic.tryst.domain.diagnostics.DiagnosticSeverity;
 import eu.kalafatic.tryst.domain.diagnostics.DiagnosticStatus;
 import eu.kalafatic.tryst.domain.diagnostics.GeneralDiagnosticRules;
+import eu.kalafatic.tryst.domain.diagnostics.ModelNameMatcher;
 import eu.kalafatic.tryst.domain.diagnostics.ResolutionAction;
 import eu.kalafatic.tryst.domain.diagnostics.ResolutionActionType;
 import eu.kalafatic.tryst.domain.diagnostics.ResolutionContext;
@@ -197,6 +198,75 @@ class DiagnosticFrameworkTest {
         assertTrue(diagnostic.actions().stream()
                 .noneMatch(a -> a.type() == ResolutionActionType.LOAD_MODEL),
                 "loading a model cannot fix an unreachable provider");
+    }
+
+    @Test
+    void conservativeModelNameMatchingForProviderSwitches() {
+        assertTrue(ModelNameMatcher.isSameModel("Qwen-Qwen3-14B-GGUF:Q4_K_M",
+                        "hf.co/Qwen/Qwen3-14B-GGUF:Q4_K_M"),
+                "ENR's normalized name and Ollama's name denote the same model");
+        assertTrue(ModelNameMatcher.isSameModel("hf.co/Qwen/Qwen3-14B-GGUF:Q4_K_M",
+                "hf.co/Qwen/Qwen3-14B-GGUF:Q4_K_M"));
+        assertFalse(ModelNameMatcher.isSameModel("Qwen-Qwen3-14B-GGUF:Q4_K_M",
+                        "Qwen-Qwen3-14B-GGUF:Q8_0"),
+                "a different tag is a different model artifact");
+        assertFalse(ModelNameMatcher.isSameModel("Qwen-Qwen3-14B-GGUF:Q4_K_M",
+                "llama3.2:3b"));
+        assertFalse(ModelNameMatcher.isSameModel("evo:latest", "evo2:latest"));
+        assertFalse(ModelNameMatcher.isSameModel("", "evo:latest"));
+    }
+
+    @Test
+    void providerLoadLimitationRecommendsAProviderThatCanServeTheModel() {
+        // The exact failure from ENR: its native loader only supports llama, so an
+        // Ollama-sourced qwen3 model cannot be started by the resolved provider.
+        DiagnosticRequest request = DiagnosticRequest.builder("ai_connectivity_test",
+                        DiagnosticCategory.AI_MODEL)
+                .component("AI Connectivity Test")
+                .provider("enr-default", "ENR", "http://localhost:28780")
+                .model("Qwen-Qwen3-14B-GGUF:Q4_K_M")
+                .error("ENR could not load model 'Qwen-Qwen3-14B-GGUF:Q4_K_M' (HTTP 422). "
+                        + "ENR error: START_FAILED — Unsupported GGUF architecture family: "
+                        + "'qwen3' (supported: llama)")
+                .reachability(true, true, true)
+                .loading(AIProvider.ModelLoadingState.NOT_LOADED, true)
+                .otherProviderMatches(List.of(new DiagnosticRequest.ProviderModelMatch(
+                        "ollama-default", "OLLAMA", "hf.co/Qwen/Qwen3-14B-GGUF:Q4_K_M")))
+                .build();
+
+        Diagnostic diagnostic = engine.diagnose(request);
+        assertEquals("AI_MODEL_LOAD_UNSUPPORTED", diagnostic.id());
+        assertEquals(RootCauseConfidence.CONFIRMED, diagnostic.confidence(),
+                "the provider's own error proves the limitation");
+        ResolutionAction recommended = diagnostic.recommendedAction().orElseThrow();
+        assertEquals(ResolutionActionType.SWITCH_PROVIDER, recommended.type());
+        assertEquals("ollama-default", recommended.parameter("providerId"));
+        assertEquals("hf.co/Qwen/Qwen3-14B-GGUF:Q4_K_M", recommended.parameter("modelId"));
+        assertTrue(recommended.requiresConfirmation());
+        assertTrue(diagnostic.explanation().contains("ollama-default"));
+    }
+
+    @Test
+    void notLoadedModelOffersSwitchingToAProviderThatServesIt() {
+        DiagnosticRequest request = DiagnosticRequest.builder("ai_connectivity_test",
+                        DiagnosticCategory.AI_MODEL)
+                .component("AI Connectivity Test")
+                .provider("enr-default", "ENR", "http://localhost:28780")
+                .model("Qwen-Qwen3-14B-GGUF:Q4_K_M")
+                .reachability(true, true, true)
+                .loading(AIProvider.ModelLoadingState.NOT_LOADED, true)
+                .otherProviderMatches(List.of(new DiagnosticRequest.ProviderModelMatch(
+                        "ollama-default", "OLLAMA", "hf.co/Qwen/Qwen3-14B-GGUF:Q4_K_M")))
+                .build();
+
+        Diagnostic diagnostic = engine.diagnose(request);
+        assertEquals("AI_MODEL_NOT_LOADED", diagnostic.id());
+        assertEquals(ResolutionActionType.LOAD_MODEL,
+                diagnostic.recommendedAction().orElseThrow().type());
+        assertTrue(diagnostic.actions().stream()
+                        .anyMatch(a -> a.type() == ResolutionActionType.SWITCH_PROVIDER
+                                && "ollama-default".equals(a.parameter("providerId"))),
+                "switching to the provider that serves the model must be offered");
     }
 
     @Test

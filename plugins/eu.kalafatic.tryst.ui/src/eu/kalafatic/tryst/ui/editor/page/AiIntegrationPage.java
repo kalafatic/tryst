@@ -1393,18 +1393,35 @@ public class AiIntegrationPage extends AbstractTrystEditorPage {
                                 .toList();
         List<eu.kalafatic.tryst.domain.diagnostics.DiagnosticRequest.ProviderModelMatch> matches =
                 new java.util.ArrayList<>();
-        if (!modelAvailable && catalog != null && resolved.hasModel()) {
+        if (catalog != null && resolved.hasModel()) {
+            // Cross-provider matches are relevant in both directions: when the resolved
+            // provider does not own the model (select/switch), and when it owns the model
+            // but cannot load it (switch to the provider that can serve it). Exact
+            // identifiers are matched; providers that expose the same model under a
+            // different normalized name (ENR normalizes Ollama names) are matched with the
+            // conservative ModelNameMatcher. The user still approves every switch.
+            java.util.Set<String> seen = new java.util.HashSet<>();
             for (AiModelRegistryService.PublishedModel model : catalog.getAllModels()) {
-                if (model.available() && resolved.modelId().equals(model.modelIdentifier())
-                        && !providerId.equals(model.providerId())) {
-                    String type = providerRegistry != null
-                            ? providerRegistry.findProvider(model.providerId())
-                                    .map(eu.kalafatic.tryst.domain.ai.AiProviderDescriptor::type)
-                                    .orElse("")
-                            : "";
-                    matches.add(new eu.kalafatic.tryst.domain.diagnostics.DiagnosticRequest
-                            .ProviderModelMatch(model.providerId(), type, model.modelIdentifier()));
+                if (!model.available() || providerId.equals(model.providerId())) {
+                    continue;
                 }
+                String candidate = model.modelIdentifier();
+                if (candidate == null || candidate.isBlank()) {
+                    continue;
+                }
+                boolean sameModel = resolved.modelId().equals(candidate)
+                        || eu.kalafatic.tryst.domain.diagnostics.ModelNameMatcher
+                                .isSameModel(resolved.modelId(), candidate);
+                if (!sameModel || !seen.add(model.providerId() + "::" + candidate)) {
+                    continue;
+                }
+                String type = providerRegistry != null
+                        ? providerRegistry.findProvider(model.providerId())
+                                .map(eu.kalafatic.tryst.domain.ai.AiProviderDescriptor::type)
+                                .orElse("")
+                        : "";
+                matches.add(new eu.kalafatic.tryst.domain.diagnostics.DiagnosticRequest
+                        .ProviderModelMatch(model.providerId(), type, candidate));
             }
         }
         eu.kalafatic.tryst.domain.diagnostics.DiagnosticCategory category = modelAvailable

@@ -27,6 +27,7 @@ public final class AiDiagnosticRules {
                 new CatalogNotDiscoveredRule(),
                 new CrossProviderModelRule(),
                 new ModelNotAvailableRule(),
+                new ModelLoadUnsupportedRule(),
                 new ModelNotLoadedRule(),
                 new InferenceRejectedRule());
     }
@@ -418,6 +419,119 @@ public final class AiDiagnosticRules {
         }
     }
 
+    /**
+     * The provider rejected loading/starting the model. This is an engine compatibility or
+     * model-artifact limitation of the resolved provider, not a connectivity problem. The
+     * reliable resolution is to use a provider that can actually serve the model.
+     */
+    static final class ModelLoadUnsupportedRule implements DiagnosticRule {
+
+        @Override
+        public String id() {
+            return "AI_MODEL_LOAD_UNSUPPORTED";
+        }
+
+        @Override
+        public int priority() {
+            return 78;
+        }
+
+        @Override
+        public boolean applies(DiagnosticRequest request) {
+            if (!isAiCategory(request)) {
+                return false;
+            }
+            String error = request.errorMessage().toLowerCase(Locale.ROOT);
+            return error.contains("unsupported gguf architecture")
+                    || error.contains("failed to load")
+                    || error.contains("start_failed")
+                    || error.contains("load_failed")
+                    || error.contains("could not load model");
+        }
+
+        @Override
+        public Diagnostic diagnose(DiagnosticRequest request) {
+            List<ResolutionAction> actions = new ArrayList<>();
+            String recommended = "";
+            for (DiagnosticRequest.ProviderModelMatch match : request.otherProviderMatches()) {
+                String id = "switch-provider:" + match.providerId() + ":" + match.modelId();
+                actions.add(new ResolutionAction(id, ResolutionActionType.SWITCH_PROVIDER,
+                        "Switch to " + match.providerId()
+                                + (match.providerType().isBlank() ? "" : " (" + match.providerType() + ")"),
+                        "Use provider \"" + match.providerId() + "\" with the model \""
+                                + match.modelId() + "\", which serves it directly.",
+                        "The execution environment resolves to a provider that can run the model.",
+                        ResolutionRisk.HIGH, "", true,
+                        java.util.Map.of("providerId", match.providerId(),
+                                "modelId", match.modelId())));
+                if (recommended.isBlank()) {
+                    recommended = id;
+                }
+            }
+            int index = 0;
+            for (DiagnosticRequest.AvailableModel available : suggestedModels(request)) {
+                if (available.modelId().equals(request.modelId()) || index++ >= 3) {
+                    continue;
+                }
+                String id = "select-model:" + available.modelId();
+                actions.add(new ResolutionAction(id, ResolutionActionType.SELECT_MODEL,
+                        "Use \"" + available.modelId() + "\" instead",
+                        "Select a different model of the resolved provider.",
+                        "The execution environment uses a model the provider can serve.",
+                        ResolutionRisk.MEDIUM, "", true,
+                        java.util.Map.of("providerId", request.providerId(),
+                                "modelId", available.modelId())));
+                if (recommended.isBlank()) {
+                    recommended = id;
+                }
+            }
+            String refresh = "refresh-catalog";
+            actions.add(action(refresh, ResolutionActionType.REFRESH_CATALOG,
+                    "Refresh the model catalog",
+                    "Re-discover the provider's models in case the catalog entry is stale.",
+                    "The provider's current model list is published.",
+                    ResolutionRisk.LOW, false));
+            if (recommended.isBlank()) {
+                recommended = refresh;
+            }
+
+            List<DiagnosticEvidence> evidence = new ArrayList<>();
+            evidence.add(DiagnosticEvidence.of("Resolved provider", request.providerId()
+                    + (request.providerType().isBlank() ? "" : " (" + request.providerType() + ")"),
+                    "AiExecutionResolver"));
+            evidence.add(DiagnosticEvidence.of("Selected model", request.modelId(),
+                    "execution configuration"));
+            if (!request.otherProviderMatches().isEmpty()) {
+                String providers = request.otherProviderMatches().stream()
+                        .map(m -> m.providerId() + " (" + m.modelId() + ")")
+                        .reduce((a, b) -> a + ", " + b).orElse("");
+                evidence.add(DiagnosticEvidence.of("Model available from", providers,
+                        "other provider catalogs"));
+            }
+            evidence.add(DiagnosticEvidence.of("Provider error", request.errorMessage(), "load action"));
+
+            String alternate = request.otherProviderMatches().isEmpty() ? ""
+                    : " The model is available from "
+                            + request.otherProviderMatches().stream()
+                                    .map(DiagnosticRequest.ProviderModelMatch::providerId)
+                                    .distinct().reduce((a, b) -> a + ", " + b).orElse("")
+                            + ", which can serve it directly.";
+            return new Diagnostic("AI_MODEL_LOAD_UNSUPPORTED", null,
+                    DiagnosticCategory.AI_MODEL, DiagnosticSeverity.ERROR,
+                    "The provider cannot load the selected model",
+                    "The provider \"" + request.providerId() + "\" rejected starting the "
+                            + "model \"" + request.modelId() + "\". The provider reported: "
+                            + request.errorMessage() + alternate,
+                    request.technicalDetails(),
+                    "AI Model",
+                    "loadFailed=true error=" + request.errorMessage(),
+                    "The provider can load and serve the model",
+                    "The resolved provider's inference engine cannot load this model",
+                    RootCauseConfidence.CONFIRMED,
+                    evidence, recommended, actions, true, Instant.now());
+        }
+    }
+
     /** The model exists but a provider that requires explicit loading has not loaded it. */
     static final class ModelNotLoadedRule implements DiagnosticRule {
 
@@ -470,6 +584,20 @@ public final class AiDiagnosticRules {
                         ResolutionRisk.MEDIUM, "", true,
                         java.util.Map.of("providerId", request.providerId(),
                                 "modelId", available.modelId())));
+            }
+            // A provider that cannot serve the model may be replaced by one that does.
+            for (DiagnosticRequest.ProviderModelMatch match : request.otherProviderMatches()) {
+                actions.add(new ResolutionAction(
+                        "switch-provider:" + match.providerId() + ":" + match.modelId(),
+                        ResolutionActionType.SWITCH_PROVIDER,
+                        "Switch to " + match.providerId()
+                                + (match.providerType().isBlank() ? "" : " (" + match.providerType() + ")"),
+                        "Use provider \"" + match.providerId() + "\" with model \""
+                                + match.modelId() + "\", which can serve it without explicit loading.",
+                        "The execution environment resolves to a provider that serves the model.",
+                        ResolutionRisk.HIGH, "", true,
+                        java.util.Map.of("providerId", match.providerId(),
+                                "modelId", match.modelId())));
             }
             // A load can succeed while the catalog/loading state seen by the provider is
             // stale (ENR registers a manager-started catalog model under its artifact

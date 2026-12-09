@@ -68,8 +68,13 @@ public class AiResolutionActionExecutor implements ResolutionActionExecutor {
         } catch (Exception e) {
             TrystLog.error(AiResolutionActionExecutor.class,
                     "Resolution action " + action.id() + " failed: " + e.getMessage(), e);
-            return ResolutionResult.failure(
-                    "The resolution action failed: " + e.getMessage(), e.toString());
+            // Report the provider's own message without wrapping noise: the diagnostic
+            // framework re-reads this text to produce the next proposal. The action is
+            // executed asynchronously, so unwrap the ExecutionException envelope.
+            Throwable cause = unwrap(e);
+            String message = cause.getMessage() != null && !cause.getMessage().isBlank()
+                    ? cause.getMessage() : cause.getClass().getSimpleName();
+            return ResolutionResult.failure(message, cause.toString());
         }
     }
 
@@ -182,6 +187,16 @@ public class AiResolutionActionExecutor implements ResolutionActionExecutor {
                 : ResolutionResult.failure(
                         "Provider \"" + providerId + "\" is still unreachable"
                                 + (status == null ? "." : ": " + status.message()), "");
+    }
+
+    private static Throwable unwrap(Throwable error) {
+        Throwable current = error;
+        while ((current instanceof java.util.concurrent.ExecutionException
+                || current instanceof java.util.concurrent.CompletionException)
+                && current.getCause() != null) {
+            current = current.getCause();
+        }
+        return current;
     }
 
     private String resolvedProviderId() {

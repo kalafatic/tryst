@@ -105,6 +105,16 @@ diagnosis with a one-click load. Applying it uses the provider's real lifecycle 
 then re-runs real inference to verify the resolution. Model start requests use a dedicated
 long timeout because loading a multi-gigabyte model can take minutes.
 
+When a provider rejects loading the model (for example ENR's native loader supports only
+`llama`, not Ollama-sourced `qwen3` artifacts), the failure triggers a fresh diagnosis
+`AI_MODEL_LOAD_UNSUPPORTED` with CONFIRMED confidence. It recommends switching to a
+provider that serves the same model. Providers expose one model under different identifiers
+(ENR normalizes `hf.co/Qwen/Qwen3-14B-GGUF:Q4_K_M` to `Qwen-Qwen3-14B-GGUF:Q4_K_M`); the
+conservative `ModelNameMatcher` (identical tag plus shared distinctive name tokens) is used
+only to propose that switch, never to substitute a model automatically. The approved switch
+is persisted in the unified configuration and verified by real inference through the new
+provider.
+
 ## 7. Extension points
 
 - Add a `DiagnosticRule` (stable id, priority, `applies`, `diagnose`) for a new subsystem

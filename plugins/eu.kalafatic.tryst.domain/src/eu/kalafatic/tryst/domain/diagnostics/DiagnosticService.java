@@ -153,8 +153,15 @@ public class DiagnosticService {
         } catch (Exception e) {
             TrystLog.error(DiagnosticService.class,
                     "Resolution executor failed for action " + action.id() + ": " + e.getMessage(), e);
-            return ResolutionResult.failure(
-                    "The resolution action failed: " + e.getMessage(), e.toString());
+            Throwable cause = e;
+            while ((cause instanceof java.util.concurrent.ExecutionException
+                    || cause instanceof java.util.concurrent.CompletionException)
+                    && cause.getCause() != null) {
+                cause = cause.getCause();
+            }
+            String message = cause.getMessage() != null && !cause.getMessage().isBlank()
+                    ? cause.getMessage() : cause.getClass().getSimpleName();
+            return ResolutionResult.failure(message, cause.toString());
         }
     }
 
