@@ -6,7 +6,7 @@
 
     <groupId>eu.kalafatic.tryst</groupId>
     <artifactId>eu.kalafatic.tryst.parent</artifactId>
-    <version>2.6.11-SNAPSHOT</version>
+    <version>2.6.12-SNAPSHOT</version>
     <packaging>pom</packaging>
     <name>TRYST - Parent</name>
     <description>Parent POM for TRYST Standalone Eclipse RCP Application</description>

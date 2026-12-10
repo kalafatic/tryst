@@ -54,7 +54,8 @@ public final class ConnectedApplicationsHttpHandler implements HttpHandler {
         String method = exchange.getRequestMethod().toUpperCase();
 
         exchange.getResponseHeaders().set("Content-Type", "application/json");
-        exchange.getResponseHeaders().set("Access-Control-Allow-Origin", "*");
+        eu.kalafatic.tryst.infrastructure.server.HttpCors.apply(exchange,
+                "Content-Type, Authorization");
         exchange.getResponseHeaders().set("Access-Control-Allow-Headers", "Content-Type, Authorization");
         exchange.getResponseHeaders().set("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
 

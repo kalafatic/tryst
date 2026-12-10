@@ -128,7 +128,8 @@ class CommunicationServiceTest {
         HttpURLConnection optionsConn = (HttpURLConnection) URI.create("http://127.0.0.1:" + port + "/api/status").toURL().openConnection();
         optionsConn.setRequestMethod("OPTIONS");
         assertEquals(204, optionsConn.getResponseCode());
-        assertEquals("*", optionsConn.getHeaderField("Access-Control-Allow-Origin"));
+        // No wildcard CORS by default; a browser UI is served same-origin.
+        assertNotEquals("*", optionsConn.getHeaderField("Access-Control-Allow-Origin"));
 
         httpServer.stop();
         assertFalse(httpServer.isRunning());

@@ -2,16 +2,17 @@ Manifest-Version: 1.0
 Bundle-ManifestVersion: 2
 Bundle-Name: TRYST Evolution Integration
 Bundle-SymbolicName: eu.kalafatic.tryst.evo.integration;singleton:=true
-Bundle-Version: 2.6.11.qualifier
+Bundle-Version: 2.6.12.qualifier
 Bundle-RequiredExecutionEnvironment: JavaSE-25
 Require-Bundle: org.eclipse.osgi,
  org.eclipse.equinox.common,
  org.eclipse.core.runtime,
- eu.kalafatic.tryst.core;bundle-version="2.6.11",
- eu.kalafatic.tryst.domain;bundle-version="2.6.11",
- eu.kalafatic.tryst.infrastructure;bundle-version="2.6.11"
+ eu.kalafatic.tryst.core;bundle-version="2.6.12",
+ eu.kalafatic.tryst.domain;bundle-version="2.6.12",
+ eu.kalafatic.tryst.infrastructure;bundle-version="2.6.12"
 Export-Package: eu.kalafatic.tryst.evo.integration.client,
  eu.kalafatic.tryst.evo.integration.mcp,
  eu.kalafatic.tryst.evo.integration.model,
- eu.kalafatic.tryst.evo.integration.service
+ eu.kalafatic.tryst.evo.integration.service,
+ eu.kalafatic.tryst.evo.integration.security
 Automatic-Module-Name: eu.kalafatic.tryst.evo.integration

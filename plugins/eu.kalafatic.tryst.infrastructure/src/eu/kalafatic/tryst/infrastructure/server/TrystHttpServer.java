@@ -587,9 +587,8 @@ public class TrystHttpServer implements TrystHttpService {
     private static void sendJsonResponse(HttpExchange exchange, int statusCode, String json) throws IOException {
         byte[] bytes = json.getBytes(StandardCharsets.UTF_8);
         exchange.getResponseHeaders().set("Content-Type", "application/json; charset=UTF-8");
-        exchange.getResponseHeaders().set("Access-Control-Allow-Origin", "*");
-        exchange.getResponseHeaders().set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
-        exchange.getResponseHeaders().set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-User-Id, X-CSRF-Token, X-Correlation-Id");
+        HttpCors.apply(exchange, "Content-Type, Authorization, X-User-Id, "
+                + "X-CSRF-Token, X-Correlation-Id");
         applySecurityHeaders(exchange);
 
         String correlationId = eu.kalafatic.tryst.core.log.CorrelationContext.getCorrelationId();
@@ -10071,7 +10070,6 @@ public class TrystHttpServer implements TrystHttpService {
             }
 
             exchange.getResponseHeaders().set("Content-Type", contentType);
-            exchange.getResponseHeaders().set("Access-Control-Allow-Origin", "*");
             exchange.sendResponseHeaders(200, content.length);
             try (OutputStream os = exchange.getResponseBody()) {
                 os.write(content);

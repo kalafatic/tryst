@@ -24,6 +24,9 @@ class TeipClientTest {
 
     @BeforeEach
     void setUp() throws Exception {
+        // Wire-level tests against a plaintext stub: use the explicit migration mode.
+        // The production default (standard) is covered by the TEIP-SEC transport tests.
+        System.setProperty("tryst.teip.security.mode", "development");
         mockServer = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         mockPort = mockServer.getAddress().getPort();
         client = new TeipClient(Duration.ofSeconds(5));
@@ -31,6 +34,7 @@ class TeipClientTest {
 
     @AfterEach
     void tearDown() {
+        System.clearProperty("tryst.teip.security.mode");
         if (mockServer != null) {
             mockServer.stop(0);
         }
@@ -45,7 +49,7 @@ class TeipClientTest {
                 "status": "UP",
                 "protocol": "TEIP",
                 "version": "1.1",
-                "engineVersion": "2.6.11",
+                "engineVersion": "2.6.12",
                 "nodeId": "evo-test",
                 "uptimeSeconds": 100,
                 "timestamp": "2026-11-06T18:00:00Z"

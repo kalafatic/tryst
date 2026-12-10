@@ -1666,6 +1666,10 @@ public class ApplicationLifecycleCoordinator implements TrystServerLifecycleServ
             server.registerHandler("/api/mcp",
                     new eu.kalafatic.tryst.evo.integration.service.EvoHttpHandlers.McpHttpHandler(
                             this.mcpServer, this.evoIntegrationService));
+            // TEIP-SEC 1.1 secure MCP transport (handshake + encrypted JSON-RPC).
+            server.registerHandler("/teip/v1",
+                    new eu.kalafatic.tryst.evo.integration.security.TeipSecureMcpHttpHandler(
+                            this.mcpServer, this.evoIntegrationService));
         }
         if (connectedApplicationRegistry != null) {
             server.registerHandler("/api/integration/applications",

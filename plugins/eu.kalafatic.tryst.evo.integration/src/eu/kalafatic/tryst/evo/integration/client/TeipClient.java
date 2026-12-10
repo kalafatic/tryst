@@ -3,6 +3,8 @@ package eu.kalafatic.tryst.evo.integration.client;
 import eu.kalafatic.tryst.core.error.TrystInfrastructureException;
 import eu.kalafatic.tryst.core.log.TrystLog;
 import eu.kalafatic.tryst.evo.integration.model.TeipModels.*;
+import eu.kalafatic.tryst.evo.integration.security.TeipSecureTransport;
+import eu.kalafatic.tryst.evo.integration.security.TeipSecurityException;
 
 import java.io.IOException;
 import java.net.URI;
@@ -28,6 +30,13 @@ public class TeipClient {
 
     private final HttpClient httpClient;
     private final Duration timeout;
+    /**
+     * One TEIP-SEC transport per endpoint. The transport owns the automatic hybrid PQC
+     * handshake, the encrypted envelopes and the automatic rekeying; the TEIP operations
+     * below are unchanged in either mode.
+     */
+    private final java.util.concurrent.ConcurrentHashMap<String, TeipSecureTransport>
+            secureTransports = new java.util.concurrent.ConcurrentHashMap<>();
 
     public TeipClient(Duration timeout) {
         this.timeout = timeout != null ? timeout : Duration.ofSeconds(60);
@@ -42,12 +51,9 @@ public class TeipClient {
 
     public TeipHealthResponse checkHealth(String endpoint, String authToken) throws IOException, InterruptedException {
         String base = normalizeEndpoint(endpoint);
-        HttpRequest req = createRequestBuilder(base + "/teip/v1/health", authToken)
-                .GET()
-                .build();
-
-        HttpResponse<String> resp = sendWithRetry(req);
-        if (resp.statusCode() == 200) {
+        TransportResponse resp = transport(base, "GET", "/teip/v1/health", null,
+                authToken, null);
+        if (resp.status() == 200) {
             return parseHealthResponse(resp.body());
         }
         throw errorFor("EVO health check", resp);
@@ -55,12 +61,9 @@ public class TeipClient {
 
     public TeipCapabilitiesResponse getCapabilities(String endpoint, String authToken) throws IOException, InterruptedException {
         String base = normalizeEndpoint(endpoint);
-        HttpRequest req = createRequestBuilder(base + "/teip/v1/capabilities", authToken)
-                .GET()
-                .build();
-
-        HttpResponse<String> resp = sendWithRetry(req);
-        if (resp.statusCode() == 200) {
+        TransportResponse resp = transport(base, "GET", "/teip/v1/capabilities", null,
+                authToken, null);
+        if (resp.status() == 200) {
             return parseCapabilitiesResponse(resp.body());
         }
         throw errorFor("EVO capabilities retrieval", resp);
@@ -69,19 +72,14 @@ public class TeipClient {
     public TeipExecutionResponse createExecution(String endpoint, String authToken, TeipExecutionRequest request) throws IOException, InterruptedException {
         String base = normalizeEndpoint(endpoint);
         String jsonBody = serializeExecutionRequest(request);
+        String idempotencyKey = request.idempotencyKey() == null
+                || request.idempotencyKey().isBlank() ? null : request.idempotencyKey();
 
-        HttpRequest.Builder b = createRequestBuilder(base + "/teip/v1/executions", authToken)
-                .header("Content-Type", "application/json")
-                .POST(HttpRequest.BodyPublishers.ofString(jsonBody));
-
-        if (request.idempotencyKey() != null && !request.idempotencyKey().isBlank()) {
-            b.header("Idempotency-Key", request.idempotencyKey());
-        }
-
-        HttpResponse<String> resp = sendWithRetry(b.build());
+        TransportResponse resp = transport(base, "POST", "/teip/v1/executions",
+                jsonBody, authToken, idempotencyKey);
         // TEIP 1.1 §4.3: 202 Accepted (new execution), 200 OK (idempotent duplicate);
         // clients MUST accept 200/201/202.
-        if (resp.statusCode() == 200 || resp.statusCode() == 201 || resp.statusCode() == 202) {
+        if (resp.status() == 200 || resp.status() == 201 || resp.status() == 202) {
             return parseExecutionResponse(resp.body());
         }
         throw errorFor("EVO execution creation", resp);
@@ -89,12 +87,9 @@ public class TeipClient {
 
     public TeipExecutionStatus getExecutionStatus(String endpoint, String authToken, String executionId) throws IOException, InterruptedException {
         String base = normalizeEndpoint(endpoint);
-        HttpRequest req = createRequestBuilder(base + "/teip/v1/executions/" + executionId, authToken)
-                .GET()
-                .build();
-
-        HttpResponse<String> resp = sendWithRetry(req);
-        if (resp.statusCode() == 200) {
+        TransportResponse resp = transport(base, "GET",
+                "/teip/v1/executions/" + executionId, null, authToken, null);
+        if (resp.status() == 200) {
             return parseExecutionStatus(resp.body());
         }
         throw errorFor("EVO execution status retrieval", resp);
@@ -102,13 +97,10 @@ public class TeipClient {
 
     public TeipEventsResponse getExecutionEvents(String endpoint, String authToken, String executionId, long afterSequence, int limit) throws IOException, InterruptedException {
         String base = normalizeEndpoint(endpoint);
-        String url = base + "/teip/v1/executions/" + executionId + "/events?afterSequence=" + afterSequence + "&limit=" + (limit > 0 ? limit : 100);
-        HttpRequest req = createRequestBuilder(url, authToken)
-                .GET()
-                .build();
-
-        HttpResponse<String> resp = sendWithRetry(req);
-        if (resp.statusCode() == 200) {
+        String path = "/teip/v1/executions/" + executionId + "/events?afterSequence="
+                + afterSequence + "&limit=" + (limit > 0 ? limit : 100);
+        TransportResponse resp = transport(base, "GET", path, null, authToken, null);
+        if (resp.status() == 200) {
             return parseEventsResponse(resp.body(), executionId);
         }
         throw errorFor("EVO execution events retrieval", resp);
@@ -116,12 +108,9 @@ public class TeipClient {
 
     public TeipExecutionResult getExecutionResult(String endpoint, String authToken, String executionId) throws IOException, InterruptedException {
         String base = normalizeEndpoint(endpoint);
-        HttpRequest req = createRequestBuilder(base + "/teip/v1/executions/" + executionId + "/result", authToken)
-                .GET()
-                .build();
-
-        HttpResponse<String> resp = sendWithRetry(req);
-        if (resp.statusCode() == 200) {
+        TransportResponse resp = transport(base, "GET",
+                "/teip/v1/executions/" + executionId + "/result", null, authToken, null);
+        if (resp.status() == 200) {
             return parseExecutionResult(resp.body());
         }
         throw errorFor("EVO execution result retrieval", resp);
@@ -129,16 +118,54 @@ public class TeipClient {
 
     public TeipCancelResponse cancelExecution(String endpoint, String authToken, String executionId) throws IOException, InterruptedException {
         String base = normalizeEndpoint(endpoint);
-        HttpRequest req = createRequestBuilder(base + "/teip/v1/executions/" + executionId + "/cancel", authToken)
-                .header("Content-Type", "application/json")
-                .POST(HttpRequest.BodyPublishers.ofString("{}"))
-                .build();
-
-        HttpResponse<String> resp = sendWithRetry(req);
-        if (resp.statusCode() == 200) {
+        TransportResponse resp = transport(base, "POST",
+                "/teip/v1/executions/" + executionId + "/cancel", "{}", authToken, null);
+        if (resp.status() == 200) {
             return parseCancelResponse(resp.body());
         }
         throw errorFor("EVO execution cancellation", resp);
+    }
+
+    /** Transport result independent of the security mode. */
+    private record TransportResponse(int status, String body) {
+    }
+
+    /**
+     * Executes one TEIP operation. In a secure mode it goes through the TEIP-SEC envelope;
+     * in the explicit development mode it uses authenticated plaintext. There is no other
+     * path: a secure-mode failure is surfaced, never downgraded.
+     */
+    private TransportResponse transport(String base, String method, String path,
+            String body, String authToken, String idempotencyKey)
+            throws IOException, InterruptedException {
+        if (TeipSecureTransport.enabled()) {
+            try {
+                TeipSecureTransport.Response response = secureTransport(base)
+                        .send(method, path, body, authToken, idempotencyKey);
+                return new TransportResponse(response.status(), response.body());
+            } catch (TeipSecurityException e) {
+                throw new TrystInfrastructureException("TEIP security (" + e.code()
+                        + "): " + e.getMessage(), e);
+            }
+        }
+        HttpRequest.Builder builder = createRequestBuilder(base + path, authToken);
+        if ("POST".equalsIgnoreCase(method)) {
+            builder.header("Content-Type", "application/json");
+            builder.POST(body == null ? HttpRequest.BodyPublishers.noBody()
+                    : HttpRequest.BodyPublishers.ofString(body));
+        } else {
+            builder.GET();
+        }
+        if (idempotencyKey != null && !idempotencyKey.isBlank()) {
+            builder.header("Idempotency-Key", idempotencyKey);
+        }
+        HttpResponse<String> response = sendWithRetry(builder.build());
+        return new TransportResponse(response.statusCode(), response.body());
+    }
+
+    private TeipSecureTransport secureTransport(String base) {
+        return secureTransports.computeIfAbsent(base,
+                endpoint -> new TeipSecureTransport(endpoint, timeout));
     }
 
     private HttpRequest.Builder createRequestBuilder(String url, String authToken) {
@@ -208,13 +235,16 @@ public class TeipClient {
         );
     }
 
-    private static TrystInfrastructureException errorFor(String operation, HttpResponse<String> resp) {
+    private static TrystInfrastructureException errorFor(String operation,
+            TransportResponse resp) {
         TeipError teipError = parseErrorResponse(resp.body());
         if (teipError != null && teipError.code() != null) {
             return new TrystInfrastructureException(
-                    operation + " failed (HTTP " + resp.statusCode() + ", " + teipError.code() + "): " + teipError.message());
+                    operation + " failed (HTTP " + resp.status() + ", "
+                            + teipError.code() + "): " + teipError.message());
         }
-        return new TrystInfrastructureException(operation + " failed with status " + resp.statusCode() + ": " + resp.body());
+        return new TrystInfrastructureException(operation + " failed with status "
+                + resp.status() + ": " + resp.body());
     }
 
     // JSON Parsing and Serialization Helpers

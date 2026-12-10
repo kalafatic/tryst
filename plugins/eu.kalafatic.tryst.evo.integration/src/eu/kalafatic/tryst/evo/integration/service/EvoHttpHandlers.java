@@ -41,11 +41,10 @@ public final class EvoHttpHandlers {
             }
             String method = exchange.getRequestMethod().toUpperCase();
 
-            // Set CORS & JSON headers
+            // JSON content type; CORS only for explicitly allow-listed origins.
             exchange.getResponseHeaders().set("Content-Type", "application/json");
-            exchange.getResponseHeaders().set("Access-Control-Allow-Origin", "*");
-            exchange.getResponseHeaders().set("Access-Control-Allow-Headers", "Content-Type, Authorization, Idempotency-Key");
-            exchange.getResponseHeaders().set("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+            eu.kalafatic.tryst.infrastructure.server.HttpCors.apply(exchange,
+                    "Content-Type, Authorization, Idempotency-Key");
 
             if ("OPTIONS".equals(method)) {
                 exchange.sendResponseHeaders(204, -1);
@@ -302,13 +301,23 @@ public final class EvoHttpHandlers {
         @Override
         public void handle(HttpExchange exchange) throws IOException {
             exchange.getResponseHeaders().set("Content-Type", "application/json");
-            exchange.getResponseHeaders().set("Access-Control-Allow-Origin", "*");
-            exchange.getResponseHeaders().set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Execution-Id, X-Correlation-Id");
-            exchange.getResponseHeaders().set("Access-Control-Allow-Methods", "POST, OPTIONS");
+            eu.kalafatic.tryst.infrastructure.server.HttpCors.apply(exchange,
+                    "Content-Type, Authorization, X-Execution-Id, X-Correlation-Id");
 
             String method = exchange.getRequestMethod().toUpperCase();
             if ("OPTIONS".equals(method)) {
                 exchange.sendResponseHeaders(204, -1);
+                return;
+            }
+
+            // TEIP-SEC 1.1: in production the MCP plane is only reachable through the
+            // authenticated, encrypted envelope. There is no plaintext fallback.
+            if (eu.kalafatic.tryst.evo.integration.security.TeipSecureTransport.enabled()) {
+                writeJsonRpcError(exchange, null, -32000,
+                        "SECURITY_REQUIRED: TEIP-SEC secure transport is mandatory. "
+                                + "Use the TEIP-SEC MCP channel or set "
+                                + "tryst.teip.security.mode=development explicitly for "
+                                + "an audited migration window.");
                 return;
             }
 

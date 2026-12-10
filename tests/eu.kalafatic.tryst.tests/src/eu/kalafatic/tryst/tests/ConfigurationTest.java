@@ -31,7 +31,7 @@ class ConfigurationTest {
     void testConfigurationValidation() {
         assertThrows(TrystApplicationException.class, () -> new ApplicationConfiguration(
                 "   ",
-                "2.6.11",
+                "2.6.12",
                 Path.of("/tmp"),
                 Path.of("/tmp/.tryst"),
                 Path.of("/tmp/.tryst/workspace")
@@ -39,7 +39,7 @@ class ConfigurationTest {
 
         assertThrows(NullPointerException.class, () -> new ApplicationConfiguration(
                 null,
-                "2.6.11",
+                "2.6.12",
                 Path.of("/tmp"),
                 Path.of("/tmp/.tryst"),
                 Path.of("/tmp/.tryst/workspace")

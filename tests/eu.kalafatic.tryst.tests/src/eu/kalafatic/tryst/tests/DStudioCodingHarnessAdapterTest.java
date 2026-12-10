@@ -42,6 +42,9 @@ class DStudioCodingHarnessAdapterTest {
 
     @BeforeEach
     void setUp() throws Exception {
+        // Wire-level tests against a plaintext stub: use the explicit migration mode.
+        // The production default (standard) is covered by the TEIP-SEC transport tests.
+        System.setProperty("tryst.teip.security.mode", "development");
         stubStatus.set("COMPLETED");
         cancelReceived.set(false);
         stubServer = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
@@ -91,6 +94,7 @@ class DStudioCodingHarnessAdapterTest {
 
     @AfterEach
     void tearDown() {
+        System.clearProperty("tryst.teip.security.mode");
         stubServer.stop(0);
     }
 

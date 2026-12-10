@@ -2,7 +2,7 @@
 <feature
       id="eu.kalafatic.tryst.feature"
       label="TRYST Feature"
-      version="2.6.11.qualifier"
+      version="2.6.12.qualifier"
       provider-name="eu.kalafatic">
 
    <description>

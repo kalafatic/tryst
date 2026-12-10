@@ -1,6 +1,8 @@
 package eu.kalafatic.tryst.evo.integration.client;
 
 import eu.kalafatic.tryst.core.log.TrystLog;
+import eu.kalafatic.tryst.evo.integration.security.TeipSecureTransport;
+import eu.kalafatic.tryst.evo.integration.security.TeipSecurityException;
 
 import java.io.IOException;
 import java.net.URI;
@@ -31,6 +33,7 @@ public class EvoMcpClient {
     private final HttpClient httpClient;
     private final Duration timeout;
     private final AtomicLong requestIds = new AtomicLong(0);
+    private volatile TeipSecureTransport secureTransport;
 
     public EvoMcpClient() {
         this(Duration.ofSeconds(30));
@@ -51,6 +54,36 @@ public class EvoMcpClient {
                            Map<String, Object> arguments) throws IOException, InterruptedException {
         String request = buildToolCallJson(toolName, arguments);
         String base = normalizeEndpoint(endpoint);
+        if (TeipSecureTransport.enabled()) {
+            try {
+                TeipSecureTransport transport = secureTransport;
+                if (transport == null) {
+                    synchronized (this) {
+                        transport = secureTransport;
+                        if (transport == null) {
+                            transport = new TeipSecureTransport(base, timeout,
+                                    TeipSecureTransport.home(), "tryst-evo-client",
+                                    "mcp");
+                            secureTransport = transport;
+                        }
+                    }
+                }
+                TeipSecureTransport.Response response = transport.send("POST", "/mcp",
+                        request, authToken, null);
+                if (response.status() != 200) {
+                    throw new IOException("EVO MCP HTTP " + response.status() + ": "
+                            + response.body());
+                }
+                if (response.body().contains("\"error\"")) {
+                    throw new IOException("EVO MCP error response: "
+                            + truncate(response.body(), 400));
+                }
+                return response.body();
+            } catch (TeipSecurityException e) {
+                throw new IOException("TEIP-SEC MCP transport failed (" + e.code()
+                        + "): " + e.getMessage(), e);
+            }
+        }
         HttpRequest.Builder builder = HttpRequest.newBuilder()
                 .uri(URI.create(base + "/mcp"))
                 .header("Content-Type", "application/json")
