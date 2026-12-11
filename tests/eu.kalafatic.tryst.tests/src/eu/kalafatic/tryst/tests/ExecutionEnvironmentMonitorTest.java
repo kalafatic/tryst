@@ -657,6 +657,20 @@ public class ExecutionEnvironmentMonitorTest {
     }
 
     @Test
+    public void testNoHarnessSelectedUsesBuiltInAgentAndIsReady() {
+        harnessRegistry.selectApplication("");
+        ExecutionEnvironmentMonitor m = createMonitor(true);
+        var snapshot = m.refreshNow();
+
+        assertTrue(snapshot.ready(), "no external harness is required by default");
+        assertFalse(snapshot.requiredComponents()
+                        .contains(ExecutionEnvironmentMonitor.ComponentId.HARNESS),
+                "the built-in local agent does not require a connected harness");
+        assertEquals(ExecutionEnvironmentMonitor.Health.UNKNOWN,
+                snapshot.component(ExecutionEnvironmentMonitor.ComponentId.HARNESS).health());
+    }
+
+    @Test
     public void testStatusChangeAndBlockedEventsArePublished(@TempDir Path tempDir) {        List<EnvironmentEvents.StatusChangedEvent> statusEvents = new CopyOnWriteArrayList<>();
         eventBus.subscribe(EnvironmentEvents.StatusChangedEvent.class, statusEvents::add);
         List<EnvironmentEvents.TaskBlockedEvent> blockedEvents = new CopyOnWriteArrayList<>();

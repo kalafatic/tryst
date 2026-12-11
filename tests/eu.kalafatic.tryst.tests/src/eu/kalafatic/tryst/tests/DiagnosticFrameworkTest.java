@@ -217,6 +217,46 @@ class DiagnosticFrameworkTest {
     }
 
     @Test
+    void providerTimeoutIsDiagnosedWithProbableCauseAndAlternatives() {
+        DiagnosticRequest request = DiagnosticRequest.builder("ai_connectivity_test",
+                        DiagnosticCategory.AI_INFERENCE)
+                .component("AI Connectivity Test")
+                .provider("enr-default", "ENR", "http://localhost:28780")
+                .model(QWEN)
+                .error("ENR chat failed: request timed out")
+                .reachability(true, true, true)
+                .otherProviderMatches(List.of(new DiagnosticRequest.ProviderModelMatch(
+                        "ollama-default", "OLLAMA", "hf.co/Qwen/Qwen3-14B-GGUF:Q4_K_M")))
+                .build();
+
+        Diagnostic diagnostic = engine.diagnose(request);
+        assertEquals("AI_PROVIDER_TIMEOUT", diagnostic.id());
+        assertEquals(RootCauseConfidence.PROBABLE, diagnostic.confidence(),
+                "a timeout is ambiguous and must never be presented as a confirmed cause");
+        assertEquals(ResolutionActionType.SWITCH_PROVIDER,
+                diagnostic.recommendedAction().orElseThrow().type());
+        assertTrue(diagnostic.actions().stream()
+                .anyMatch(a -> a.type() == ResolutionActionType.VERIFY_ENDPOINT));
+        assertTrue(diagnostic.actions().stream()
+                .anyMatch(a -> a.type() == ResolutionActionType.RETRY_OPERATION));
+    }
+
+    @Test
+    void providerTimeoutWithoutAlternativeRecommendsEndpointVerification() {
+        DiagnosticRequest request = DiagnosticRequest.builder("ai_connectivity_test",
+                        DiagnosticCategory.AI_INFERENCE)
+                .provider("enr-default", "ENR", "http://localhost:28780")
+                .model(QWEN)
+                .error("request timed out")
+                .reachability(true, true, true)
+                .build();
+        Diagnostic diagnostic = engine.diagnose(request);
+        assertEquals("AI_PROVIDER_TIMEOUT", diagnostic.id());
+        assertEquals(ResolutionActionType.VERIFY_ENDPOINT,
+                diagnostic.recommendedAction().orElseThrow().type());
+    }
+
+    @Test
     void providerLoadLimitationRecommendsAProviderThatCanServeTheModel() {
         // The exact failure from ENR: its native loader only supports llama, so an
         // Ollama-sourced qwen3 model cannot be started by the resolved provider.

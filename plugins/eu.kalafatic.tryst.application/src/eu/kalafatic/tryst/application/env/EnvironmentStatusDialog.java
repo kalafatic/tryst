@@ -214,17 +214,45 @@ public class EnvironmentStatusDialog extends Dialog {
             return;
         }
         Optional<String> selected = registry.getSelectedApplicationId();
+        // The built-in local agent is a first-class choice, so the selection can always be
+        // cleared from the settings surface.
+        java.util.List<String> labels = new ArrayList<>();
+        java.util.List<String> values = new ArrayList<>();
+        labels.add("(built-in local agent)" + (selected.isEmpty() ? " (selected)" : ""));
+        values.add("");
+        for (ConnectedApplicationDescriptor app : apps) {
+            labels.add(app.getId() + " — " + app.getName()
+                    + (app.getId().equals(selected.orElse("")) ? " (selected)" : ""));
+            values.add(app.getId());
+        }
         SelectOptionDialog selection = new SelectOptionDialog(getShell(), "Select Coding Harness",
-                "Choose the coding harness used for delegated execution (blank = built-in local agent).",
-                apps.stream().map(a -> a.getId() + " — " + a.getName()
-                        + (a.getId().equals(selected.orElse("")) ? " (selected)" : "")).toList(),
-                apps.stream().map(ConnectedApplicationDescriptor::getId).toList());
+                "Choose the coding harness used for delegated execution "
+                        + "(built-in local agent = no external application required).",
+                labels, values);
         if (selection.open() == Dialog.OK) {
             String chosen = selection.getSelectedValue();
-            if (chosen == null || chosen.isBlank()) {
-                registry.selectApplication("");
-            } else {
-                registry.selectApplication(chosen);
+            String harnessId = chosen == null ? "" : chosen;
+            registry.selectApplication(harnessId);
+            // Keep the unified execution configuration consistent with the registry: a
+            // harness pinned in the global configuration wins over the registry at
+            // delegation time, so both layers must change together.
+            eu.kalafatic.tryst.domain.ai.ExecutionConfigurationService execService =
+                    coord != null ? coord.getExecutionConfigurationService() : null;
+            if (execService != null) {
+                try {
+                    var existing = execService.getGlobal().orElseGet(() ->
+                            eu.kalafatic.tryst.domain.ai.ExecutionConfiguration.empty(
+                                    eu.kalafatic.tryst.domain.ai.ExecutionConfiguration.SOURCE_GLOBAL));
+                    execService.saveGlobal(new eu.kalafatic.tryst.domain.ai.ExecutionConfiguration(
+                            harnessId, existing.providerId(), existing.modelId(),
+                            existing.agentProfileId(), existing.executionParameters(),
+                            existing.toolPermissions(), existing.resourceLimits(),
+                            existing.harnessSettings(),
+                            eu.kalafatic.tryst.domain.ai.ExecutionConfiguration.SOURCE_GLOBAL));
+                } catch (Exception e) {
+                    TrystLog.warn(EnvironmentStatusDialog.class,
+                            "Could not persist the harness selection: " + e.getMessage());
+                }
             }
             refreshNow();
         }

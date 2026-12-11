@@ -24,6 +24,7 @@ public final class AiDiagnosticRules {
         return List.of(
                 new ProviderNotConfiguredRule(),
                 new ProviderUnavailableRule(),
+                new ProviderTimeoutRule(),
                 new CatalogNotDiscoveredRule(),
                 new CrossProviderModelRule(),
                 new ModelNotAvailableRule(),
@@ -160,6 +161,107 @@ public final class AiDiagnosticRules {
                             : "The resolved provider did not respond to the connection test",
                     refused ? RootCauseConfidence.CONFIRMED : RootCauseConfidence.PROBABLE,
                     evidence, "verify-endpoint", actions, false, Instant.now());
+        }
+    }
+
+    /**
+     * The provider accepted the connection but did not answer the inference request within
+     * the configured timeout. This is ambiguous: the provider may still be loading a large
+     * model, may be busy, or the endpoint may be unresponsive.
+     */
+    static final class ProviderTimeoutRule implements DiagnosticRule {
+
+        @Override
+        public String id() {
+            return "AI_PROVIDER_TIMEOUT";
+        }
+
+        @Override
+        public int priority() {
+            return 82;
+        }
+
+        @Override
+        public boolean applies(DiagnosticRequest request) {
+            if (!isAiCategory(request)) {
+                return false;
+            }
+            String error = request.errorMessage().toLowerCase(Locale.ROOT);
+            return error.contains("timed out") || error.contains("timeout")
+                    || error.contains("time out");
+        }
+
+        @Override
+        public Diagnostic diagnose(DiagnosticRequest request) {
+            List<ResolutionAction> actions = new ArrayList<>();
+            String recommended = "";
+            for (DiagnosticRequest.ProviderModelMatch match : request.otherProviderMatches()) {
+                String id = "switch-provider:" + match.providerId() + ":" + match.modelId();
+                actions.add(new ResolutionAction(id, ResolutionActionType.SWITCH_PROVIDER,
+                        "Switch to " + match.providerId()
+                                + (match.providerType().isBlank() ? "" : " (" + match.providerType() + ")"),
+                        "Use provider \"" + match.providerId() + "\" with model \""
+                                + match.modelId() + "\", which serves the same model.",
+                        "The execution environment resolves to a provider that serves the model.",
+                        ResolutionRisk.HIGH, "", true,
+                        java.util.Map.of("providerId", match.providerId(),
+                                "modelId", match.modelId())));
+                if (recommended.isBlank()) {
+                    recommended = id;
+                }
+            }
+            String verify = "verify-endpoint";
+            actions.add(action(verify, ResolutionActionType.VERIFY_ENDPOINT,
+                    "Verify the provider endpoint",
+                    "Probe the provider endpoint without changing any configuration.",
+                    "Confirms whether the provider responds at all.",
+                    ResolutionRisk.LOW, false));
+            actions.add(action("retry", ResolutionActionType.RETRY_OPERATION,
+                    "Retry the operation",
+                    "A large model may still be loading; retry after the provider settles.",
+                    "The operation is attempted again and re-verified.",
+                    ResolutionRisk.LOW, false));
+            actions.add(action("refresh-catalog", ResolutionActionType.REFRESH_CATALOG,
+                    "Refresh the provider's model catalog",
+                    "Re-discover the provider's models to detect configuration drift.",
+                    "The model catalog reflects the provider's current state.",
+                    ResolutionRisk.LOW, false));
+            if (recommended.isBlank()) {
+                recommended = verify;
+            }
+
+            List<DiagnosticEvidence> evidence = new ArrayList<>();
+            evidence.add(DiagnosticEvidence.of("Resolved provider", request.providerId()
+                    + (request.providerType().isBlank() ? "" : " (" + request.providerType() + ")"),
+                    "AiExecutionResolver"));
+            evidence.add(DiagnosticEvidence.of("Endpoint", display(request.endpoint()),
+                    "provider descriptor"));
+            evidence.add(DiagnosticEvidence.of("Selected model", display(request.modelId()),
+                    "execution configuration"));
+            evidence.add(DiagnosticEvidence.of("Reported error", request.errorMessage(),
+                    "inference request"));
+            String alternate = request.otherProviderMatches().isEmpty() ? ""
+                    : " The same model is served by "
+                            + request.otherProviderMatches().stream()
+                                    .map(DiagnosticRequest.ProviderModelMatch::providerId)
+                                    .distinct().reduce((a, b) -> a + ", " + b).orElse("")
+                            + ".";
+            return new Diagnostic("AI_PROVIDER_TIMEOUT", null,
+                    DiagnosticCategory.AI_INFERENCE, DiagnosticSeverity.ERROR,
+                    "The inference provider did not respond in time",
+                    "The provider \"" + request.providerId() + "\" accepted the connection but "
+                            + "did not answer the inference request within the configured timeout. "
+                            + "This is not proof that the model is unavailable: a large model may "
+                            + "still be loading, the runtime may be busy, or the endpoint may be "
+                            + "unresponsive." + alternate,
+                    request.technicalDetails(),
+                    "AI Inference",
+                    "error=" + request.errorMessage(),
+                    "The provider answers the inference request within the timeout",
+                    "A timeout occurred while waiting for the provider response",
+                    RootCauseConfidence.PROBABLE,
+                    evidence, recommended, actions, !recommended.startsWith("switch-provider:"),
+                    Instant.now());
         }
     }
 

@@ -598,14 +598,11 @@ public class ApplicationLifecycleCoordinator implements TrystServerLifecycleServ
                 new eu.kalafatic.tryst.infrastructure.persistence.repository.SqliteDCodeConfigurationRepository(databaseManager);
         connectedApplicationRegistry.registerAdapter(
                 new eu.kalafatic.tryst.infrastructure.dcode.DCodeCodingHarnessAdapter(dcodeConfigRepo));
-        // Preserve historical behavior: EVO delegation was active whenever the EVO
-        // configuration was enabled. Since Phase 6 DCode is the family default harness —
-        // when nothing has been explicitly selected, DCode is selected; an explicit EVO
-        // selection (or any other operator choice) is always respected.
-        if (connectedApplicationRegistry.getSelectedApplicationId().isEmpty()) {
-            connectedApplicationRegistry.selectApplication(
-                    eu.kalafatic.tryst.infrastructure.dcode.DCodeCodingHarnessAdapter.APPLICATION_ID);
-        }
+        // External coding harnesses are opt-in: TRYST must have a working execution
+        // environment out of the box, so the built-in local agent is the default. A harness
+        // is only required when the operator explicitly selects one (the selection is
+        // persisted and respected across restarts). Selecting an external application that
+        // is not running must never silently disable task execution at startup.
 
         // ExternalAiDelegator over the registry: TaskWorker's existing seam now routes the
         // implementation step through the selected connected coding harness. Task-level
@@ -1294,6 +1291,56 @@ public class ApplicationLifecycleCoordinator implements TrystServerLifecycleServ
 
     public eu.kalafatic.tryst.domain.ai.AiExecutionResolver getAiExecutionResolver() {
         return aiExecutionResolver;
+    }
+
+    /**
+     * Explicit operator recovery: stop requiring an external coding harness and run with
+     * the built-in local agent.
+     *
+     * <p>Clears the persisted connected-application selection and the harness override of
+     * the global execution configuration, refreshes the immutable snapshot of never-started
+     * blocked tasks that were pinned to the unavailable harness, and re-assesses the
+     * execution environment. This is always an explicit user action; nothing is changed
+     * silently at startup.</p>
+     */
+    public void useBuiltInLocalAgent() {
+        if (connectedApplicationRegistry != null) {
+            connectedApplicationRegistry.selectApplication("");
+        }
+        if (executionConfigurationService != null) {
+            try {
+                executionConfigurationService.getGlobal().ifPresent(existing ->
+                        executionConfigurationService.saveGlobal(
+                                new eu.kalafatic.tryst.domain.ai.ExecutionConfiguration(
+                                        "", existing.providerId(), existing.modelId(),
+                                        existing.agentProfileId(), existing.executionParameters(),
+                                        existing.toolPermissions(), existing.resourceLimits(),
+                                        existing.harnessSettings(),
+                                        eu.kalafatic.tryst.domain.ai.ExecutionConfiguration.SOURCE_GLOBAL)));
+            } catch (Exception e) {
+                TrystLog.warn(ApplicationLifecycleCoordinator.class,
+                        "Could not clear the global harness override: " + e.getMessage());
+            }
+        }
+        // Blocked tasks have never started, so their acceptance snapshot may be re-resolved
+        // by this explicit operator action to reflect the environment now in effect.
+        if (aiExecutionResolver != null && taskRepository != null) {
+            try {
+                for (eu.kalafatic.tryst.domain.model.Task task : taskRepository.findAllTasks()) {
+                    if (task.getStatus() == eu.kalafatic.tryst.domain.model.TaskStatus.BLOCKED) {
+                        aiExecutionResolver.refreshTaskSnapshot(task.getProjectId(), task.getId());
+                    }
+                }
+            } catch (Exception e) {
+                TrystLog.warn(ApplicationLifecycleCoordinator.class,
+                        "Could not refresh blocked task snapshots: " + e.getMessage());
+            }
+        }
+        if (executionEnvironmentMonitor != null) {
+            executionEnvironmentMonitor.refreshNow();
+        }
+        TrystLog.info(ApplicationLifecycleCoordinator.class,
+                "Execution environment switched to the built-in local agent (explicit recovery)");
     }
 
     public eu.kalafatic.tryst.domain.diagnostics.DiagnosticService getDiagnosticService() {

@@ -98,6 +98,12 @@ The dialog bounds itself to the screen and scrolls its content vertically. The p
 actions (Apply Selected Solution, Re-run Verification, Ask AI, Close) live in the dialog
 button bar, which is always visible regardless of the diagnosis length.
 
+A provider that accepts the connection but does not answer within the configured timeout is
+diagnosed as `AI_PROVIDER_TIMEOUT` with PROBABLE confidence. The explanation states that a
+timeout is not proof of an unavailable model (a large model may still be loading), and the
+resolution offers endpoint verification, retry, catalog refresh and — when the same model is
+served by another provider — an approved provider switch.
+
 The AI Connectivity Test detects a model that the provider has not loaded *before* sending
 a request that is guaranteed to be rejected, and presents the `AI_MODEL_NOT_LOADED`
 diagnosis with a one-click load. Applying it uses the provider's real lifecycle surface

@@ -100,6 +100,7 @@ public class EnvironmentNotReadyDialog extends Dialog {
     @Override
     protected void createButtonsForButtonBar(Composite parent) {
         createButton(parent, 100, "Start Missing Components", false);
+        createButton(parent, 104, "Use Built-in Local Agent", false);
         createButton(parent, 101, "Open Environment Status", false);
         createButton(parent, 102, "View Task", false);
         createButton(parent, 103, "Keep Task Queued", false);
@@ -110,6 +111,7 @@ public class EnvironmentNotReadyDialog extends Dialog {
     protected void buttonPressed(int buttonId) {
         switch (buttonId) {
             case 100 -> startMissingComponents();
+            case 104 -> useBuiltInLocalAgent();
             case 101 -> openEnvironmentStatus();
             case 102 -> viewTask();
             case 103 -> close();
@@ -161,6 +163,56 @@ public class EnvironmentNotReadyDialog extends Dialog {
                     MessageDialog.openWarning(getShell(), "Environment Still Not Ready",
                             "The execution environment is still not ready. "
                                     + "Review the component status and recovery guidance in the environment status dialog.");
+                    openEnvironmentStatus();
+                }
+            });
+        });
+    }
+
+    /**
+     * One-click recovery for the most common blocker: an external coding harness that is
+     * selected but not running. The operator explicitly chooses the built-in local agent;
+     * the harness selection and the global harness override are cleared and blocked tasks
+     * are re-evaluated.
+     */
+    private void useBuiltInLocalAgent() {
+        ApplicationLifecycleCoordinator coord = TrystApplication.getCoordinator();
+        if (coord == null) {
+            MessageDialog.openError(getShell(), "Recovery",
+                    "Application lifecycle coordinator unavailable.");
+            return;
+        }
+        try {
+            coord.useBuiltInLocalAgent();
+        } catch (Exception e) {
+            MessageDialog.openError(getShell(), "Recovery",
+                    "Could not switch to the built-in local agent: " + e.getMessage());
+            return;
+        }
+        Thread.ofVirtual().start(() -> {
+            ExecutionEnvironmentMonitor.EnvironmentSnapshot snapshot = null;
+            try {
+                snapshot = coord.getExecutionEnvironmentMonitor() != null
+                        ? coord.getExecutionEnvironmentMonitor().refreshWithModelDiscovery()
+                        : null;
+            } catch (Exception e) {
+                TrystLog.warn(EnvironmentNotReadyDialog.class,
+                        "Environment re-check after built-in agent switch failed: " + e.getMessage());
+            }
+            final ExecutionEnvironmentMonitor.EnvironmentSnapshot finalSnapshot = snapshot;
+            getShell().getDisplay().asyncExec(() -> {
+                if (getShell() == null || getShell().isDisposed()) {
+                    return;
+                }
+                if (finalSnapshot != null && finalSnapshot.ready()) {
+                    MessageDialog.openInformation(getShell(), "Environment Restored",
+                            "The execution environment is ready with the built-in local agent. "
+                                    + "The queued task will start automatically.");
+                    close();
+                } else {
+                    MessageDialog.openWarning(getShell(), "Environment Still Not Ready",
+                            "The coding harness is no longer required, but the environment still "
+                                    + "has unresolved problems. Review the environment status.");
                     openEnvironmentStatus();
                 }
             });
