@@ -1429,6 +1429,24 @@ public class TrystHttpServer implements TrystHttpService {
                     return;
                 }
 
+                if ("DELETE".equalsIgnoreCase(exchange.getRequestMethod())) {
+                    if (ctx.isPresent() && !ctx.get().user().hasPermission(Permission.CREATE_PROJECTS)) {
+                        permissionManager.recordAudit(userId, "PROJECT_DELETE", "project", projectId, null, null,
+                                "DENIED", "Lacks CREATE_PROJECTS (project management) permission");
+                        sendJsonResponse(exchange, 403, "{\"error\": \"Permission required to remove a project\"}");
+                        return;
+                    }
+                    boolean deleted = projectRepository.delete(projectId);
+                    if (!deleted) {
+                        sendJsonResponse(exchange, 404, "{\"error\": \"Project not found: " + escapeJson(projectId) + "\"}");
+                        return;
+                    }
+                    permissionManager.recordAudit(userId, "PROJECT_DELETE", "project", projectId, projectId, null,
+                            "SUCCESS", "Removed project configuration; existing tasks are unlinked");
+                    sendJsonResponse(exchange, 200, "{\"success\": true, \"id\": \"" + escapeJson(projectId) + "\"}");
+                    return;
+                }
+
                 sendJsonResponse(exchange, 404, "{\"error\": \"Not Found\"}");
                 return;
             }
@@ -5775,6 +5793,15 @@ public class TrystHttpServer implements TrystHttpService {
                                     <div class="section-title" style="margin: 0;">Projects</div>
                                     <button class="btn btn-sm btn-primary" onclick="openCreateProjectModal()">+ Add</button>
                                 </div>
+                                <div class="nav-toolbar">
+                                    <label title="Select or clear every project">
+                                        <input type="checkbox" id="projSelectAll" onchange="toggleSelectAllProjects(this.checked)"> Select all
+                                    </label>
+                                    <button class="btn btn-sm btn-default" onclick="expandAllProjects()" title="Expand every project to show its repository details">Expand</button>
+                                    <button class="btn btn-sm btn-default" onclick="collapseAllProjects()" title="Collapse every project">Collapse</button>
+                                    <button class="btn btn-sm btn-danger" id="projBulkRemove" onclick="removeSelectedProjects()" disabled title="Remove the selected projects">Remove selected</button>
+                                    <span id="projSelCount" style="font-size:11px;color:var(--muted);"></span>
+                                </div>
                                 <div id="projectsSideList" style="font-size: 12px;">Loading projects...</div>
                             </div>
                         </div>
@@ -6487,6 +6514,11 @@ public class TrystHttpServer implements TrystHttpService {
 
                         // In-memory registries to avoid unsafe inline serialization in HTML attributes
                         const projectsRegistry = new Map();
+                        // Projects navigator state: multi-selection, expansion, active node.
+                        let projectListCache = [];
+                        const projectSelection = new Set();
+                        const expandedProjects = new Set();
+                        let activeProjectId = '';
                         const reviewsRegistry = new Map();
                         const workflowsRegistry = new Map();
 
@@ -7226,20 +7258,14 @@ public class TrystHttpServer implements TrystHttpService {
                                         list.map(p => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)}</option>`).join('');
                                 }
 
-                                if (sideList) {
-                                    if (list.length === 0) {
-                                        sideList.innerHTML = '<div style="color:var(--muted);">No projects available.</div>';
-                                    } else {
-                                        sideList.innerHTML = list.map(p => `
-                                            <div class="list-item" onclick="selectProjectById('${escapeHtml(p.id)}')">
-                                                <b>${escapeHtml(p.name)}</b>
-                                                <div style="font-size: 11px; color: var(--muted);">${escapeHtml(p.id.substring(0,8))}</div>
-                                            </div>
-                                        `).join('');
-                                    }
-                                }
+                                projectListCache = list;
+                                // Drop stale selections/expansion for projects that no longer exist.
+                                const liveIds = new Set(list.map(p => p.id));
+                                Array.from(projectSelection).forEach(id => { if (!liveIds.has(id)) projectSelection.delete(id); });
+                                Array.from(expandedProjects).forEach(id => { if (!liveIds.has(id)) expandedProjects.delete(id); });
+                                renderProjectsSidebar();
 
-                                if (list.length > 0) {
+                                if (list.length > 0 && !projectsRegistry.has(activeProjectId)) {
                                     selectProjectById(list[0].id);
                                 }
                             } catch (e) {
@@ -7250,8 +7276,251 @@ public class TrystHttpServer implements TrystHttpService {
                         function selectProjectById(id) {
                             const p = projectsRegistry.get(id);
                             if (!p) return;
+                            activeProjectId = id;
+                            document.querySelectorAll('#projectsSideList .proj-row').forEach(row => {
+                                row.classList.toggle('active', row.dataset.ctxId === id);
+                            });
                             loadProjectDetail(id);
                         }
+
+                        function renderProjectsSidebar() {
+                            const sideList = document.getElementById('projectsSideList');
+                            if (!sideList) return;
+                            const list = projectListCache || [];
+                            if (!list.length) {
+                                sideList.innerHTML = '<div style="color:var(--muted);">No projects available. Use + Add to create one.</div>';
+                                updateProjectSelectionUi();
+                                return;
+                            }
+                            sideList.innerHTML = '<div class="proj-tree">' + list.map(p => {
+                                const checked = projectSelection.has(p.id);
+                                const expanded = expandedProjects.has(p.id);
+                                const active = p.id === activeProjectId;
+                                const repo = (p.repositoryUrl || '').trim();
+                                const branch = p.defaultBranch || 'main';
+                                const status = p.status || 'UNKNOWN';
+                                const shortId = (p.id || '').substring(0, 8);
+                                return `
+                                    <div class="proj-node" data-project-id="${escapeHtml(p.id)}">
+                                        <div class="proj-row ctx-target ${active ? 'active' : ''}"
+                                             data-ctx-type="project" data-ctx-local="true"
+                                             data-ctx-id="${escapeHtml(p.id)}"
+                                             data-ctx-label="${escapeHtml(p.name)}"
+                                             data-ctx-status="${escapeHtml(status)}"
+                                             onclick="selectProjectById('${escapeHtml(p.id)}')">
+                                            <input type="checkbox" class="proj-checkbox" ${checked ? 'checked' : ''}
+                                                   title="Select project for bulk actions"
+                                                   onclick="event.stopPropagation(); toggleProjectSelection('${escapeHtml(p.id)}', this.checked)">
+                                            <span class="proj-caret" title="Expand or collapse this project"
+                                                  onclick="event.stopPropagation(); toggleProjectExpanded('${escapeHtml(p.id)}')">${expanded ? '▾' : '▸'}</span>
+                                            <span class="proj-name">${escapeHtml(p.name)}</span>
+                                            <span class="proj-id">${escapeHtml(shortId)}</span>
+                                        </div>
+                                        <div class="proj-children ${expanded ? 'open' : ''}">
+                                            <div class="proj-child">📦 <span>${repo ? escapeHtml(repo) : 'No repository URL configured'}</span></div>
+                                            <div class="proj-child">🌿 <span>${escapeHtml(branch)}</span></div>
+                                            <div class="proj-child">⏺ <span>${escapeHtml(status)}</span></div>
+                                            <div class="proj-child proj-child-actions">
+                                                <button class="btn btn-sm btn-default" onclick="event.stopPropagation(); renameProject('${escapeHtml(p.id)}')">Rename…</button>
+                                                <button class="btn btn-sm btn-default" onclick="event.stopPropagation(); selectProjectById('${escapeHtml(p.id)}')">Edit configuration</button>
+                                                <button class="btn btn-sm btn-default" onclick="event.stopPropagation(); openNewTaskForProject('${escapeHtml(p.id)}')">New task</button>
+                                            </div>
+                                        </div>
+                                    </div>`;
+                            }).join('') + '</div>';
+                            updateProjectSelectionUi();
+                        }
+
+                        function toggleProjectSelection(id, checked) {
+                            if (checked) { projectSelection.add(id); } else { projectSelection.delete(id); }
+                            updateProjectSelectionUi();
+                        }
+
+                        function toggleSelectAllProjects(checked) {
+                            projectSelection.clear();
+                            if (checked) { (projectListCache || []).forEach(p => projectSelection.add(p.id)); }
+                            renderProjectsSidebar();
+                        }
+
+                        function updateProjectSelectionUi() {
+                            const count = projectSelection.size;
+                            const total = (projectListCache || []).length;
+                            const countEl = document.getElementById('projSelCount');
+                            const bulk = document.getElementById('projBulkRemove');
+                            const all = document.getElementById('projSelectAll');
+                            if (countEl) { countEl.textContent = count ? count + ' selected' : ''; }
+                            if (bulk) { bulk.disabled = count === 0; }
+                            if (all) {
+                                all.checked = total > 0 && count === total;
+                                all.indeterminate = count > 0 && count < total;
+                            }
+                        }
+
+                        function toggleProjectExpanded(id) {
+                            if (expandedProjects.has(id)) { expandedProjects.delete(id); } else { expandedProjects.add(id); }
+                            renderProjectsSidebar();
+                        }
+
+                        function expandAllProjects() {
+                            (projectListCache || []).forEach(p => expandedProjects.add(p.id));
+                            renderProjectsSidebar();
+                        }
+
+                        function collapseAllProjects() {
+                            expandedProjects.clear();
+                            renderProjectsSidebar();
+                        }
+
+                        function openNewTaskForProject(id) {
+                            const selector = document.getElementById('globalProjectSelector');
+                            if (selector) { selector.value = id; }
+                            try { onGlobalProjectChanged(); } catch (e) { /* optional filter */ }
+                            openNewTaskModal();
+                        }
+
+                        function copyTextToClipboard(text) {
+                            if (navigator.clipboard && navigator.clipboard.writeText) {
+                                navigator.clipboard.writeText(text).catch(() => {});
+                                return;
+                            }
+                            const input = document.createElement('textarea');
+                            input.value = text;
+                            document.body.appendChild(input);
+                            input.select();
+                            try { document.execCommand('copy'); } catch (e) { /* ignore */ }
+                            document.body.removeChild(input);
+                        }
+
+                        async function renameProject(id) {
+                            const p = projectsRegistry.get(id);
+                            if (!p) return;
+                            const name = prompt('Rename project', p.name || '');
+                            if (name === null) return;
+                            const trimmed = name.trim();
+                            if (!trimmed || trimmed === p.name) return;
+                            try {
+                                const res = await fetch(apiUrl('/api/projects/' + id), {
+                                    method: 'PUT',
+                                    headers: Object.assign({ 'Content-Type': 'application/json' }, getAuthHeaders()),
+                                    body: JSON.stringify({ name: trimmed })
+                                });
+                                if (!res.ok) {
+                                    const data = await res.json().catch(() => ({}));
+                                    alert('Rename failed: ' + (data.error || ('HTTP ' + res.status)));
+                                    return;
+                                }
+                                const updated = await res.json();
+                                projectsRegistry.set(id, updated);
+                                const cached = projectListCache.find(x => x.id === id);
+                                if (cached) { Object.assign(cached, updated); }
+                                renderProjectsSidebar();
+                                loadProjectDetail(id);
+                            } catch (e) {
+                                alert('Rename failed: ' + e);
+                            }
+                        }
+
+                        async function removeProject(id) {
+                            const p = projectsRegistry.get(id) || { id: id, name: id };
+                            if (!confirm('Remove project "' + (p.name || id) + '"?\\n\\nThe project configuration is deleted. Existing tasks are kept and unlinked from the project.')) {
+                                return false;
+                            }
+                            try {
+                                const res = await fetch(apiUrl('/api/projects/' + id), {
+                                    method: 'DELETE',
+                                    headers: getAuthHeaders()
+                                });
+                                if (!res.ok) {
+                                    const data = await res.json().catch(() => ({}));
+                                    alert('Remove failed: ' + (data.error || ('HTTP ' + res.status)));
+                                    return false;
+                                }
+                                projectSelection.delete(id);
+                                expandedProjects.delete(id);
+                                projectsRegistry.delete(id);
+                                if (activeProjectId === id) { activeProjectId = ''; }
+                                await loadProjectsControlPlane();
+                                return true;
+                            } catch (e) {
+                                alert('Remove failed: ' + e);
+                                return false;
+                            }
+                        }
+
+                        async function removeSelectedProjects() {
+                            const ids = Array.from(projectSelection);
+                            if (!ids.length) return;
+                            const names = ids.map(id => (projectsRegistry.get(id) || { name: id }).name || id);
+                            if (!confirm('Remove ' + ids.length + ' selected project(s)?\\n\\n' + names.join('\\n')
+                                    + '\\n\\nThe project configurations are deleted. Existing tasks are kept and unlinked.')) {
+                                return;
+                            }
+                            const failures = [];
+                            for (const id of ids) {
+                                try {
+                                    const res = await fetch(apiUrl('/api/projects/' + id), {
+                                        method: 'DELETE',
+                                        headers: getAuthHeaders()
+                                    });
+                                    if (!res.ok) { failures.push((projectsRegistry.get(id) || { name: id }).name + ' (HTTP ' + res.status + ')'); }
+                                } catch (e) {
+                                    failures.push((projectsRegistry.get(id) || { name: id }).name + ' (' + e + ')');
+                                }
+                            }
+                            projectSelection.clear();
+                            await loadProjectsControlPlane();
+                            if (failures.length) {
+                                alert('Some projects could not be removed:\\n' + failures.join('\\n'));
+                            }
+                        }
+
+                        function projectMenuItems(id) {
+                            const p = projectsRegistry.get(id) || { id: id, name: id };
+                            return [
+                                { label: 'Open project', action: () => selectProjectById(id) },
+                                { label: 'New task for this project', action: () => openNewTaskForProject(id) },
+                                { separator: true },
+                                { label: 'Rename…', action: () => renameProject(id) },
+                                { label: 'Edit configuration', action: () => {
+                                        selectProjectById(id);
+                                        setTimeout(() => {
+                                            const field = document.getElementById('projCfgRepoUrl');
+                                            if (field) { field.focus(); }
+                                        }, 60);
+                                    } },
+                                { label: 'Copy project id', action: () => copyTextToClipboard(p.id) },
+                                { label: 'Refresh list', action: () => loadProjectsControlPlane() },
+                                { separator: true },
+                                { label: 'Remove project…', danger: true, action: () => removeProject(id) }
+                            ];
+                        }
+
+                        function reviewMenuItems(id) {
+                            const r = reviewsRegistry.get(id) || { id: id };
+                            return [
+                                { label: 'Open review', action: () => { try { selectReviewById(id); } catch (e) {} } },
+                                { label: 'Refresh reviews', action: () => loadReviews() },
+                                { label: 'Copy review id', action: () => copyTextToClipboard(r.id || id) }
+                            ];
+                        }
+
+                        function workspaceMenuItems(id, path) {
+                            return [
+                                { label: 'Copy sandbox path', action: () => copyTextToClipboard(path || id) },
+                                { label: 'Copy workspace id', action: () => copyTextToClipboard(id) },
+                                { label: 'Refresh workspaces', action: () => loadWorkspacesView() }
+                            ];
+                        }
+
+                        window.trystLocalMenuItems = function(target) {
+                            const ds = target && target.dataset ? target.dataset : {};
+                            const type = ds.ctxType || '';
+                            const id = ds.ctxId || '';
+                            if (type === 'project') { return projectMenuItems(id); }
+                            if (type === 'review') { return reviewMenuItems(id); }
+                            if (type === 'workspace') { return workspaceMenuItems(id, ds.ctxLabel); }
+                            return [];
+                        };
 
                         async function loadProjectDetail(id) {
                             try {
@@ -7437,7 +7706,10 @@ public class TrystHttpServer implements TrystHttpService {
                                     return;
                                 }
                                 container.innerHTML = '<table><tr><th>ID</th><th>Associated Project</th><th>Associated Task</th><th>State</th><th>Sandbox Root Path</th></tr>' +
-                                    list.map(w => `<tr><td><code>${w.id.substring(0,8)}</code></td><td>${w.projectId||'-'}</td><td>${w.taskId ? `<code>${w.taskId.substring(0,8)}</code>` : '-'}</td><td><span class="badge ${stateBadgeClass(w.state)}">${w.state}</span></td><td><code>${escapeHtml(w.path)}</code></td></tr>`).join('') + '</table>';
+                                    list.map(w => `<tr class="ctx-target" data-ctx-type="workspace" data-ctx-local="true"
+                                            data-ctx-id="${escapeHtml(w.id)}" data-ctx-label="${escapeHtml(w.path || w.id)}"
+                                            data-ctx-status="${escapeHtml(w.state || '')}">
+                                        <td><code>${w.id.substring(0,8)}</code></td><td>${w.projectId||'-'}</td><td>${w.taskId ? `<code>${w.taskId.substring(0,8)}</code>` : '-'}</td><td><span class="badge ${stateBadgeClass(w.state)}">${w.state}</span></td><td><code>${escapeHtml(w.path)}</code></td></tr>`).join('') + '</table>';
                             } catch (e) {
                                 document.getElementById('workspacesTableContainer').textContent = 'Error loading workspaces: ' + e;
                             }
@@ -8516,7 +8788,12 @@ public class TrystHttpServer implements TrystHttpService {
                                     return;
                                 }
                                 list.innerHTML = reviews.map(r => `
-                                    <div class="list-item ${activeReview && activeReview.id === r.id ? 'active' : ''}" onclick="selectReviewById('${escapeHtml(r.id)}')">
+                                    <div class="list-item ctx-target ${activeReview && activeReview.id === r.id ? 'active' : ''}"
+                                         data-ctx-type="review" data-ctx-local="true"
+                                         data-ctx-id="${escapeHtml(r.id)}"
+                                         data-ctx-label="${escapeHtml(r.branch || r.id)}"
+                                         data-ctx-status="${escapeHtml(r.status || '')}"
+                                         onclick="selectReviewById('${escapeHtml(r.id)}')">
                                         <div><strong>${escapeHtml(r.branch)}</strong> <span class="badge badge-${r.status==='APPROVED'?'success':r.status==='REJECTED'?'error':'warning'}">${escapeHtml(r.status)}</span></div>
                                         <div style="font-size: 11px; color: var(--muted); margin-top: 4px;">Task: ${escapeHtml(r.taskId ? r.taskId.substring(0,8) : '')}</div>
                                     </div>
@@ -9984,10 +10261,60 @@ public class TrystHttpServer implements TrystHttpService {
                                     focusIndex(enabledItems(), 0);
                                 } catch (e) { /* backend unavailable */ }
                             }
+                            /* Local (client-side) menu for controls whose basic actions are
+                               UI operations (open, rename, edit, add, remove, refresh). The
+                               server-driven contextual catalog remains the default. */
+                            function showLocalMenu(x, y, items, trigger) {
+                                closeMenu();
+                                if (!items || !items.length) { return false; }
+                                for (const item of items) {
+                                    if (item.separator) {
+                                        const sep = document.createElement('div');
+                                        sep.className = 'ctx-sep';
+                                        sep.setAttribute('role', 'separator');
+                                        menu.appendChild(sep);
+                                        continue;
+                                    }
+                                    const button = document.createElement('button');
+                                    button.type = 'button';
+                                    button.setAttribute('role', 'menuitem');
+                                    button.textContent = item.label;
+                                    button.disabled = !!item.disabled;
+                                    button.setAttribute('aria-disabled', item.disabled ? 'true' : 'false');
+                                    button.className = item.danger ? 'ctx-danger' : '';
+                                    if (item.title) { button.title = item.title; }
+                                    if (!item.disabled && typeof item.action === 'function') {
+                                        button.addEventListener('click', () => {
+                                            closeMenu();
+                                            try { item.action(); } catch (e) { console.error('Context action failed:', e); }
+                                        });
+                                    }
+                                    menu.appendChild(button);
+                                }
+                                menu.style.display = 'block';
+                                menu.style.left = Math.min(x, window.innerWidth - 240) + 'px';
+                                menu.style.top = Math.min(y, window.innerHeight - menu.offsetHeight - 8) + 'px';
+                                lastTrigger = trigger || null;
+                                focusIndex(enabledItems(), 0);
+                                return true;
+                            }
+                            window.trystShowLocalMenu = function(x, y, items, trigger) {
+                                return showLocalMenu(x, y, items, trigger);
+                            };
                             document.addEventListener('contextmenu', (event) => {
                                 const target = event.target.closest('.ctx-target[data-ctx-type]');
                                 if (!target) { closeMenu(); return; }
                                 event.preventDefault();
+                                if (target.dataset.ctxLocal === 'true'
+                                        && typeof window.trystLocalMenuItems === 'function') {
+                                    try {
+                                        const items = window.trystLocalMenuItems(target);
+                                        if (items && items.length) {
+                                            showLocalMenu(event.clientX, event.clientY, items, target);
+                                            return;
+                                        }
+                                    } catch (e) { /* fall back to the server-driven menu */ }
+                                }
                                 openMenu(event.clientX, event.clientY, target);
                             });
                             document.addEventListener('click', (event) => {

@@ -87,6 +87,8 @@ public class TrystNavigatorView extends ViewPart implements WorkspaceChangeListe
     private Action openInEditorAction;
     private Action expandAllAction;
     private Action collapseAllAction;
+    private Action selectAllAction;
+    private Action clearSelectionAction;
     private final AtomicLong asyncRequestCounter = new AtomicLong(0);
 
     private EventBus eventBus;
@@ -99,7 +101,11 @@ public class TrystNavigatorView extends ViewPart implements WorkspaceChangeListe
     public void createPartControl(Composite parent) {
         parent.setLayout(new GridLayout(1, false));
 
-        treeViewer = new TreeViewer(parent, SWT.BORDER | SWT.SINGLE | SWT.V_SCROLL | SWT.H_SCROLL);
+        // Multi-selection with per-node checkboxes: every tree row can be selected (checkbox
+        // or Ctrl/Shift selection) for bulk operations, while single clicks keep the existing
+        // navigation/context behaviour.
+        treeViewer = new TreeViewer(parent,
+                SWT.BORDER | SWT.MULTI | SWT.CHECK | SWT.V_SCROLL | SWT.H_SCROLL);
         treeViewer.getTree().setLayoutData(new GridData(SWT.FILL, SWT.FILL, true, true));
         treeViewer.setContentProvider(new NavigatorContentProvider());
         treeViewer.setLabelProvider(new NavigatorLabelProvider());
@@ -244,6 +250,30 @@ public class TrystNavigatorView extends ViewPart implements WorkspaceChangeListe
             }
         };
 
+        selectAllAction = new Action("Select All") {
+            @Override
+            public void run() {
+                if (treeViewer == null || treeViewer.getControl().isDisposed()) {
+                    return;
+                }
+                org.eclipse.jface.viewers.StructuredSelection selection =
+                        new org.eclipse.jface.viewers.StructuredSelection(allNavigatorNodes());
+                treeViewer.setSelection(selection, true);
+                setCheckedRecursively(treeViewer.getTree().getItems(), true);
+            }
+        };
+
+        clearSelectionAction = new Action("Clear Selection") {
+            @Override
+            public void run() {
+                if (treeViewer == null || treeViewer.getControl().isDisposed()) {
+                    return;
+                }
+                treeViewer.setSelection(org.eclipse.jface.viewers.StructuredSelection.EMPTY);
+                setCheckedRecursively(treeViewer.getTree().getItems(), false);
+            }
+        };
+
         expandAllAction = new Action("Expand All") {
             @Override
             public void run() {
@@ -265,8 +295,38 @@ public class TrystNavigatorView extends ViewPart implements WorkspaceChangeListe
         IToolBarManager toolbar = getViewSite().getActionBars().getToolBarManager();
         toolbar.add(refreshAction);
         toolbar.add(openInEditorAction);
+        toolbar.add(selectAllAction);
+        toolbar.add(clearSelectionAction);
         toolbar.add(expandAllAction);
         toolbar.add(collapseAllAction);
+    }
+
+    /** Every node currently materialised in the tree, in display order. */
+    private java.util.List<Object> allNavigatorNodes() {
+        java.util.List<Object> nodes = new java.util.ArrayList<>();
+        if (treeViewer != null && !treeViewer.getControl().isDisposed()) {
+            collectNodes(treeViewer.getTree().getItems(), nodes);
+        }
+        return nodes;
+    }
+
+    private static void collectNodes(org.eclipse.swt.widgets.TreeItem[] items,
+            java.util.List<Object> nodes) {
+        for (org.eclipse.swt.widgets.TreeItem item : items) {
+            Object data = item.getData();
+            if (data != null) {
+                nodes.add(data);
+            }
+            collectNodes(item.getItems(), nodes);
+        }
+    }
+
+    private static void setCheckedRecursively(org.eclipse.swt.widgets.TreeItem[] items,
+            boolean checked) {
+        for (org.eclipse.swt.widgets.TreeItem item : items) {
+            item.setChecked(checked);
+            setCheckedRecursively(item.getItems(), checked);
+        }
     }
 
     private void createContextMenu() {
@@ -278,6 +338,8 @@ public class TrystNavigatorView extends ViewPart implements WorkspaceChangeListe
                 populateContextMenuForNode(manager, node);
             } else {
                 manager.add(refreshAction);
+                manager.add(selectAllAction);
+                manager.add(clearSelectionAction);
                 manager.add(expandAllAction);
                 manager.add(collapseAllAction);
             }

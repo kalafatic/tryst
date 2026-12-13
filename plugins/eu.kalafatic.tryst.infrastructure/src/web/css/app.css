@@ -1125,3 +1125,105 @@ svg.wf-connections-layer path:hover { stroke: var(--accent); stroke-width: 3; }
     .grid-stats { grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); }
     .modal-lg { min-width: 0; width: 96vw; }
 }
+
+/* ==================== Projects navigator (tree + multi-selection) ==================== */
+
+.nav-toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    align-items: center;
+    margin-bottom: 8px;
+}
+
+.nav-toolbar label {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 11px;
+    color: var(--muted);
+    cursor: pointer;
+}
+
+.proj-tree {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+}
+
+.proj-node {
+    border-radius: 6px;
+}
+
+.proj-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 8px;
+    border-radius: 6px;
+    cursor: pointer;
+    border: 1px solid transparent;
+}
+
+.proj-row:hover {
+    background: var(--panel2);
+}
+
+.proj-row.active {
+    background: var(--accent-soft);
+    border-color: var(--border-strong);
+}
+
+.proj-row .proj-checkbox {
+    margin: 0;
+    cursor: pointer;
+}
+
+.proj-row .proj-caret {
+    width: 14px;
+    text-align: center;
+    color: var(--muted);
+    user-select: none;
+}
+
+.proj-row .proj-name {
+    font-weight: 600;
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.proj-row .proj-id {
+    font-size: 10px;
+    color: var(--faint);
+    font-family: var(--mono);
+}
+
+.proj-children {
+    display: none;
+    margin: 2px 0 6px 22px;
+    padding-left: 8px;
+    border-left: 1px dashed var(--border);
+}
+
+.proj-children.open {
+    display: block;
+}
+
+.proj-child {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11px;
+    color: var(--muted);
+    padding: 2px 0;
+    word-break: break-all;
+}
+
+.proj-child-actions {
+    gap: 6px;
+    padding-top: 6px;
+    flex-wrap: wrap;
+}
