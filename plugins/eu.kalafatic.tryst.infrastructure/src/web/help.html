@@ -1,17 +1,23 @@
 <!DOCTYPE html>
-<html lang="en" data-theme="light">
+<html lang="en" data-theme="light" data-density="standard">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>TRYST Help</title>
+<title>TRYST – Help &amp; Documentation</title>
+<!-- Canonical EVO Family design system first; product styles layered after. -->
+<link rel="stylesheet" href="evo-ui/css/evo.css">
 <link rel="stylesheet" href="css/app.css">
 <script>
-    /* Apply the saved UPM/Darwin theme before first paint (default: light). */
+    /* Apply the persisted EVO theme and density before first paint. */
     (function () {
         try {
             var saved = localStorage.getItem('tryst.theme');
             if (saved === 'light' || saved === 'dark') {
                 document.documentElement.dataset.theme = saved;
+            }
+            var density = localStorage.getItem('tryst.density');
+            if (density === 'standard' || density === 'comfortable' || density === 'compact') {
+                document.documentElement.dataset.density = density;
             }
         } catch (e) { /* ignore */ }
     })();
@@ -20,15 +26,33 @@
         document.documentElement.dataset.theme = next;
         try { localStorage.setItem('tryst.theme', next); } catch (e) { /* ignore */ }
     }
+    function cycleHelpDensity() {
+        var modes = ['standard', 'comfortable', 'compact'];
+        var current = document.documentElement.dataset.density || 'standard';
+        var next = modes[(modes.indexOf(current) + 1) % modes.length];
+        document.documentElement.dataset.density = next;
+        try { localStorage.setItem('tryst.density', next); } catch (e) { /* ignore */ }
+    }
 </script>
 </head>
 <body class="tryst-help">
-<header>
-    <div>
-        <h1>TRYST – AI Development Environment</h1>
-        <p>Web help served by the embedded TRYST HTTP server. Press <code>F1</code> in any view for context-specific help.</p>
+<header class="app-header tryst-help-header">
+    <div class="brand" title="TRYST – AI Development Environment">
+        <span class="brand-mark brand-mark-logo" aria-hidden="true">
+            <svg class="evo-icon evo-icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7l8-4 8 4-8 4-8-4z"></path><path d="M4 12l8 4 8-4M4 17l8 4 8-4"></path></svg>
+        </span>
+        <span class="brand-name">TRYST</span>
+        <span class="brand-sub">AI Development Environment · Help</span>
     </div>
-    <button class="btn btn-sm" onclick="toggleHelpTheme()" title="Toggle light/dark theme (UPM design standard)">Theme</button>
+    <div class="header-right app-actions">
+        <span class="muted" style="font-size: var(--fs-sm);">Web help served by the embedded TRYST HTTP server. Press <code>F1</code> in any view for context-specific help.</span>
+        <button class="btn-icon" type="button" onclick="cycleHelpDensity()" title="Change UI density (standard / comfortable / compact)" aria-label="Change UI density">
+            <svg class="evo-icon evo-icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"></path></svg>
+        </button>
+        <button class="btn-icon" type="button" onclick="toggleHelpTheme()" title="Toggle light/dark theme" aria-label="Toggle light/dark theme">
+            <svg class="evo-icon evo-icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12.8A8.5 8.5 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"></path></svg>
+        </button>
+    </div>
 </header>
 <div class="layout">
     <nav class="toc" aria-label="Help contents">

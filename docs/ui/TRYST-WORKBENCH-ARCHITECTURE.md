@@ -131,3 +131,43 @@ navigation) are intentionally not presented; unsupported platform actions such a
 are contributed through standard `ActionFactory` instances so their enabled state reflects the
 real workbench state.
 
+---
+
+## 8. EVO Family Web UI Integration
+
+TRYST consumes the canonical EVO Family design system exactly like ENR, EVO-Code,
+EVO-Studio, Evolution and UPM:
+
+- **Canonical stylesheet**: `plugins/eu.kalafatic.tryst.infrastructure/src/web/evo-ui/css/evo.css`
+  is a verbatim copy of the EVO-Code canonical `evo-ui/css/evo.css` (SHA-256 verified by
+  `EvoFamilyUiIntegrationTest`). It is loaded first by `index.html` and `help.html`.
+- **Product stylesheet**: `src/web/css/app.css` is layered after `evo.css` and contains only
+  TRYST-specific workbench layout and domain components. It defines no palette, theme, density
+  or spacing tokens and does not redefine shared components (header, navigation, buttons, forms,
+  tables, panels, tabs, modals, badges, status pills, icons, notifications, context menus).
+- **Delivery adapter**: `StaticAssetHandler` in `TrystHttpServer` already serves classpath
+  `/web/*` resources to both external browsers and the SWT `Browser` (WebKitGTK) used by
+  `EmbeddedBrowserView` and `StudioEditorPage`. It now also sends `Cache-Control: no-cache`
+  so the embedded browser picks up updated design-system assets after restart. Existing
+  context-path (`/tryst`) and root-relative resource resolution are preserved.
+- **Workbench interaction layer**: `src/web/js/tryst-workbench.js` adds the shared workbench
+  behaviour without changing backend contracts:
+  - light/dark theme and compact/standard/comfortable density persistence
+    (`tryst.theme`, `tryst.density`; `data-theme` / `data-density` on `<html>`);
+  - collapsible navigator panels (header button, `Ctrl+B`);
+  - resizable panels with persisted sizes: tab navigators, Studio (activity/editor/AI panes and
+    console dock), Workflow designer (palette/properties) and the context inspector;
+  - context inspector (toggle `Ctrl+Shift+B`, tabs Context / Runtime & Models / Diagnostics)
+    populated from live `/api/environment`, `/api/health`, `/api/models` and selection state;
+  - configurable tables (sortable headers, row search, column show/hide, column resize with
+    persisted per-table preferences) applied dynamically to rendered tables;
+  - quick filter for the active view plus projects/reviews list filters;
+  - consistent inline SVG `.evo-icon` iconography in the shared shell.
+- **TRYST-specific surfaces retained**: Dashboard (execution readiness, server health, recent
+  tasks, workspaces, completed-task counter, Runtime & Model Information), Projects &
+  Repositories with navigator/context-menu, Tasks & Queue, Code Reviews with lifecycle stepper,
+  interactive diff/comments/approval/rework, Workspaces, Resource Pools, Workflow Designer,
+  Studio (activity feed, editor/diff/history, AI assistant, console/build/tests/events), EVO
+  (TEIP), Administration and the task-intake / continue-session / auth modals.
+- **Screenshots** (live headless Firefox against a packaged TRYST server with an isolated
+  `user.home`): `docs/ui/screenshots/tryst-evo-ui-*.png`.
