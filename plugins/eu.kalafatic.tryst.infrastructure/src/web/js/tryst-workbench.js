@@ -224,7 +224,7 @@
             if (axis === 'x' && (ev.key === 'ArrowLeft' || ev.key === 'ArrowRight')) {
                 delta = (ev.key === 'ArrowRight' ? step : -step) * sign;
             } else if (axis === 'y' && (ev.key === 'ArrowUp' || ev.key === 'ArrowDown')) {
-                delta = (ev.key === 'ArrowUp' ? step : -step) * sign;
+                delta = (ev.key === 'ArrowDown' ? step : -step) * sign;
             } else {
                 return;
             }
@@ -296,6 +296,15 @@
                 defaultSize: 340, storageKey: 'layout.studioRight',
                 title: 'Drag to resize the AI assistant panel; double-click to reset'
             });
+        }
+        // Studio AI output (feed) / user instruction input sash.
+        var studioAiInput = document.getElementById('studioInstructionPanel');
+        if (studioRight && studioAiInput && studioAiInput.parentNode === studioRight) {
+            ensureSplitter('studioAiInputSplitter', studioRight, studioAiInput, {
+                target: studioAiInput, axis: 'y', sign: -1, min: 70, max: 340,
+                defaultSize: 96, storageKey: 'layout.studioAiInput',
+                title: 'Drag to resize the instruction input; double-click to reset'
+            }, 'tryst-splitter-row');
         }
         var studioBottom = document.getElementById('studioBottomPanel');
         if (studioBottom && studioBottom.parentNode) {

@@ -127,6 +127,12 @@ public class EvoFamilyUiIntegrationTest {
         assertTrue(html.contains("id=\"adminTab\""), "Administration workflow must remain");
         assertTrue(html.contains("id=\"diffContainer\""), "diff viewer must remain");
         assertTrue(html.contains("id=\"studioEditorBody\""), "studio editor must remain");
+        assertTrue(html.contains("id=\"studioInstructionPanel\""),
+                "studio AI input panel must remain addressable");
+        assertTrue(html.contains("id=\"studioAiInputSplitter\""),
+                "studio AI output/input resize sash must be present");
+        assertTrue(html.contains("studio-ai-input") && html.contains("studio-ai-feed"),
+                "studio AI output/input panels must use the unified panel styles");
         assertTrue(html.contains("clean.startsWith(base + '/')"), "context-path apiUrl bridge must remain");
     }
 
@@ -172,6 +178,12 @@ public class EvoFamilyUiIntegrationTest {
         assertTrue(body.contains(".wf-node"), "workflow designer styles must be served");
         assertTrue(body.contains(".tryst-inspector"), "context inspector layout styles must be served");
         assertTrue(body.contains(".tryst-splitter"), "resizable panel splitter styles must be served");
+        assertTrue(body.contains(".studio-ai-input")
+                        && body.contains(".studio-ai-feed")
+                        && body.contains(".studio-bottom-panel"),
+                "studio input/output panel styles must be served");
+        assertTrue(body.contains(".tryst-splitter-row::before"),
+                "resize sash must render a visible grip");
 
         // The canonical palette/theme tokens and shared components must not be redefined.
         assertFalse(body.contains("--bg:"), "product CSS must not redefine canonical --bg token");
@@ -202,6 +214,8 @@ public class EvoFamilyUiIntegrationTest {
         assertTrue(script.contains("localStorage"));
         assertTrue(script.contains("MutationObserver"));
         assertTrue(script.contains("tryst:section-changed"));
+        assertTrue(script.contains("layout.studioAiInput"),
+                "studio AI input panel height must be persisted through the resize sash");
 
         HttpResponse<String> help = get("/tryst/help.html");
         assertEquals(200, help.statusCode());

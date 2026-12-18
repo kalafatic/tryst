@@ -233,39 +233,50 @@
                 </div>
             </div>
 
-            <!-- Right Column: AI Assistant & Collaboration -->
-            <div id="studioRightPanel" style="width: 340px; min-width: 260px; border-left: 1px solid var(--border); background: var(--panel); display: flex; flex-direction: column; overflow: hidden;">
-                <div style="padding: 10px 14px; background: var(--bg); border-bottom: 1px solid var(--border); font-size: 12px; font-weight: 700; color: var(--text); display: flex; align-items: center; justify-content: space-between;">
-                    <span>AI ASSISTANT</span>
-                    <span id="stAiActivityState" style="font-size: 11px; font-weight: 500; color: var(--muted);">Ready</span>
+            <!-- Right Column: AI Assistant & Collaboration (output feed + resizable input panel) -->
+            <div id="studioRightPanel" class="studio-ai-panel">
+                <div class="studio-ai-head">
+                    <span class="studio-ai-head-title">AI Assistant</span>
+                    <span id="stAiActivityState" class="studio-ai-state">Ready</span>
                 </div>
-                <div id="studioAiFeed" style="flex: 1; overflow-y: auto; padding: 14px; display: flex; flex-direction: column; gap: 12px; font-size: 12px;">
-                    <div style="color: var(--muted); text-align: center; padding: 20px;">AI conversation and explanations will appear here.</div>
+                <div id="studioAiFeed" class="studio-ai-feed">
+                    <div class="studio-ai-empty">AI conversation and explanations will appear here.</div>
                 </div>
                 <!-- Interactive Alternatives Box -->
-                <div id="studioAlternativesContainer" style="display: none; border-top: 1px solid var(--border); background: var(--warn-soft); padding: 10px 14px; max-height: 180px; overflow-y: auto;">
-                    <div style="font-weight: 700; font-size: 11px; color: var(--warn); margin-bottom: 6px;">IMPLEMENTATION ALTERNATIVES</div>
-                    <div id="studioAlternativesList" style="font-size: 11px;"></div>
+                <div id="studioAlternativesContainer" class="studio-ai-alternatives" style="display: none;">
+                    <div class="studio-ai-alternatives-title">Implementation alternatives</div>
+                    <div id="studioAlternativesList"></div>
                 </div>
+                <!-- Resize sash between AI output and user instruction input -->
+                <div id="studioAiInputSplitter" class="tryst-splitter tryst-splitter-row"
+                     title="Drag to resize the instruction input; double-click to reset"></div>
                 <!-- User Instruction Input Area -->
-                <div style="border-top: 1px solid var(--border); padding: 12px; background: var(--bg);">
-                    <div style="display: flex; gap: 6px;">
-                        <textarea id="stUserInstructionInput" class="input-ctrl" style="flex: 1; height: 54px; resize: none; font-size: 12px; padding: 8px;" placeholder="Send guidance or instruction while task is running..."></textarea>
-                        <button class="btn btn-primary" style="height: 54px; padding: 0 14px; font-weight: 600;" onclick="sendStudioUserInstruction()">Send</button>
+                <div id="studioInstructionPanel" class="studio-ai-input">
+                    <div class="studio-ai-input-box">
+                        <textarea id="stUserInstructionInput" class="studio-ai-textarea"
+                                  placeholder="Send guidance or instruction while task is running..."
+                                  onkeydown="if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();sendStudioUserInstruction();}"></textarea>
+                        <div class="studio-ai-input-bar">
+                            <span class="studio-ai-hint">Enter to send · Shift+Enter for a new line</span>
+                            <button class="btn btn-sm btn-primary studio-ai-send" type="button" onclick="sendStudioUserInstruction()">
+                                <svg class="evo-icon evo-icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M22 2L11 13"></path><path d="M22 2l-7 20-4-9-9-4z"></path></svg>
+                                <span>Send</span>
+                            </button>
+                        </div>
                     </div>
                 </div>
             </div>
         </div>
 
         <!-- Studio Bottom Panel: Console, Build, Tests, Events -->
-        <div id="studioBottomPanel" style="height: 180px; min-height: 100px; border-top: 1px solid var(--border); background: var(--panel); display: flex; flex-direction: column;">
-            <div class="tabs tryst-studio-bottom-tabs">
-                <button id="btnStBottomConsole" class="btn small active" onclick="switchStudioBottomTab('console')">Console</button>
-                <button id="btnStBottomBuild" class="btn small" onclick="switchStudioBottomTab('build')">Build</button>
-                <button id="btnStBottomTests" class="btn small" onclick="switchStudioBottomTab('tests')">Tests</button>
-                <button id="btnStBottomEvents" class="btn small" onclick="switchStudioBottomTab('events')">Server Events</button>
+        <div id="studioBottomPanel" class="studio-bottom-panel">
+            <div class="tabs tryst-studio-bottom-tabs studio-bottom-tabs">
+                <button id="btnStBottomConsole" class="btn small active" type="button" onclick="switchStudioBottomTab('console')">Console</button>
+                <button id="btnStBottomBuild" class="btn small" type="button" onclick="switchStudioBottomTab('build')">Build</button>
+                <button id="btnStBottomTests" class="btn small" type="button" onclick="switchStudioBottomTab('tests')">Tests</button>
+                <button id="btnStBottomEvents" class="btn small" type="button" onclick="switchStudioBottomTab('events')">Server Events</button>
             </div>
-            <div id="studioBottomContent" style="flex: 1; overflow: auto; padding: 10px 14px; font-family: Consolas, monospace; font-size: 11px; background: var(--panel); color: var(--muted); line-height: 1.4;">
+            <div id="studioBottomContent" class="studio-bottom-content">
                 <div>Ready.</div>
             </div>
         </div>
@@ -1390,9 +1401,9 @@
             if (instructions && instructions.length > 0) {
                 instructions.forEach(inItem => {
                     html += `
-                        <div style="background:var(--bg2); border-radius:4px; padding:8px 10px; border-left:3px solid var(--primary);">
-                            <div style="font-size:10px; color:var(--muted); font-weight:600; text-transform:uppercase;">User Instruction (${escapeHtml(inItem.type)})</div>
-                            <div style="margin-top:4px;">${escapeHtml(inItem.content)}</div>
+                        <div class="studio-ai-msg">
+                            <div class="studio-ai-msg-head">User Instruction (${escapeHtml(inItem.type)})</div>
+                            <div class="studio-ai-msg-body">${escapeHtml(inItem.content)}</div>
                         </div>
                     `;
                 });
@@ -1401,16 +1412,16 @@
             if (comments && comments.length > 0) {
                 comments.forEach(c => {
                     html += `
-                        <div style="background:var(--warn-soft); border-radius:4px; padding:8px 10px; border-left:3px solid var(--warn);">
-                            <div style="font-size:10px; color:var(--warn); font-weight:600;">Code Comment [${escapeHtml(c.filePath || 'Workspace')}:${c.line}]</div>
-                            <div style="margin-top:4px; color:var(--warn);">${escapeHtml(c.content)}</div>
+                        <div class="studio-ai-msg studio-ai-msg--comment">
+                            <div class="studio-ai-msg-head">Code Comment [${escapeHtml(c.filePath || 'Workspace')}:${c.line}]</div>
+                            <div class="studio-ai-msg-body">${escapeHtml(c.content)}</div>
                         </div>
                     `;
                 });
             }
 
             if (!html) {
-                html = '<div style="color:var(--muted); text-align:center; padding:20px;">AI communication stream active. Ready for user guidance.</div>';
+                html = '<div class="studio-ai-empty">AI communication stream active. Ready for user guidance.</div>';
             }
             feed.innerHTML = html;
         }
